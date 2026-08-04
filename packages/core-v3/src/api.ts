@@ -650,5 +650,13 @@ export const updateMessage: ApiRequest<
   })
 )
 
-export const getMqttNode = (s: Storage): ApiRequest<withCredentials> =>
-  compose(useGetUrl(s.getBrokerLbUrl()), useCredentials())
+// Deliberately sends NO `qiscus-sdk-*` headers.
+//
+// The broker-LB endpoint is unauthenticated node discovery, and v2 called it as a
+// bare `superagent.get(brokerLbUrl)` for years. Attaching credentials turns it
+// into a CORS-preflighted request, and realtime-lb.qiscus.com's
+// `access-control-allow-headers` does NOT list the `qiscus-sdk-*` headers — so a
+// browser blocks it and axios rejects with `Error: Network Error`, breaking LB
+// failover (the client can no longer find a new broker node after a drop).
+// Verified against the live endpoint on 2026-08-03 — keep this request bare.
+export const getMqttNode = (s: Storage): ApiRequest<{}> => compose(useGetUrl(s.getBrokerLbUrl()))
