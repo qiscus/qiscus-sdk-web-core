@@ -36,12 +36,15 @@ function makeStubCore() {
   }
 }
 
-function makeAdapter(stub) {
+// `getCursor` models the shell's live `last_received_comment_id`: `index.js`
+// assigns it from the `last-message-id.new` handler, and the message guard reads
+// it back. Tests that care about the guard must advance it the same way.
+function makeAdapter(stub, getCursor = () => 0) {
   return SyncAdapter(() => ({ storage: {}, apiAdapter: {} }), {
     syncInterval: () => 1000,
     syncOnConnect: () => 5000,
     getShouldSync: () => true,
-    lastCommentId: () => 0,
+    lastCommentId: getCursor,
     statusLogin: () => true,
     enableSync: () => true,
     enableSyncEvent: () => true,
@@ -54,10 +57,17 @@ describe('sync-delegation (SyncAdapter -> core-v3 getSyncAdapter)', () => {
   describe('onRawMessages -> message.new / last-message-id.new', () => {
     it('emits message.new sorted ASC by id then last-message-id.new, guarded on lastMessageId', () => {
       const { stub, fireRawMessages } = makeStubCore()
-      const adapter = makeAdapter(stub)
+      // Mirror `index.js`: the cursor advances on `last-message-id.new`, and the
+      // guard compares against it (NOT a local "last emitted" var — that let a
+      // `lastMessageId` of 0 through and reset the cursor).
+      let cursor = 0
+      const adapter = makeAdapter(stub, () => cursor)
       const events = []
       adapter.on('message.new', (m) => events.push(['message.new', m]))
-      adapter.on('last-message-id.new', (id) => events.push(['last-message-id.new', id]))
+      adapter.on('last-message-id.new', (id) => {
+        events.push(['last-message-id.new', id])
+        cursor = id
+      })
 
       fireRawMessages({ lastMessageId: 5, comments: [{ id: 3 }, { id: 1 }, { id: 2 }] })
 
@@ -78,6 +88,15 @@ describe('sync-delegation (SyncAdapter -> core-v3 getSyncAdapter)', () => {
         ['message.new', { id: 6 }],
         ['last-message-id.new', 8],
       ])
+
+      // Regression: core-v3 substitutes 0 when `results.meta` carries no
+      // last_received_comment_id. Emitting that would reset the shell's cursor
+      // (its handler assigns unconditionally), so the next poll would ask from 0
+      // again — the "sometimes 0, sometimes correct" bug.
+      events.length = 0
+      fireRawMessages({ lastMessageId: 0, comments: [] })
+      expect(events).to.deep.equal([])
+      expect(cursor).to.equal(8)
     })
   })
 

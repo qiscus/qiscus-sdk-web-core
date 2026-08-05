@@ -424,7 +424,9 @@ export const postComment: ApiRequest<
 export const getComment: ApiRequest<
   {
     roomId: IQChatRoom['id']
-    lastMessageId: IQMessage['id']
+    // Optional: when omitted the `last_comment_id` query param is dropped
+    // entirely (axios skips undefined params) rather than sent as 0.
+    lastMessageId?: IQMessage['id']
     after?: boolean
     limit?: number
     timestamp?: string

@@ -21,7 +21,12 @@ export const getMessageAdapterRaw = (s: Storage, api: Api.ApiRequester) => ({
   },
   getMessages(
     roomId: number,
-    lastMessageId: number = 0,
+    // EXPERIMENT (uncommitted, per request): no `= 0` default, so a caller that
+    // doesn't supply last_comment_id omits the query param entirely instead of
+    // sending `last_comment_id=0`. This only affects v2, which calls this raw
+    // adapter directly; v3 goes through the decoded adapter in
+    // adapters/message.ts, which still defaults to 0 and keeps its wire as-is.
+    lastMessageId?: number,
     limit: number = 20,
     after: boolean = false,
     timestamp?: string
