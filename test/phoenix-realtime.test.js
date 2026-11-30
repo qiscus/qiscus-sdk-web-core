@@ -883,3 +883,51 @@ describe('phoenix realtime: backport review findings (also on 2.17)', () => {
     expect(mq.calls.map((c) => c[0])).to.include('closeConnection')
   })
 })
+
+describe('phoenix realtime: re-check of the phoenix.2 fixes', () => {
+  let router
+  afterEach(() => {
+    if (router) router.px.stop()
+    router = null
+  })
+
+  it('closeConnection() does not outlive the session: after logout + login, transport changes apply again', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp({ config: { realtime_transport: 'mqtt', realtime_url: '' } })
+    const mq = fakeMqtt()
+    router = new RealtimeRouter(fakeCore(http), mq, { transport: 'phoenix', ...fastOpts(gw), transportChangeJitterMs: 0 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    await router.closeConnection()
+    router.disconnect()
+    router.subscribeUserChannel() // identity-token login: no connect() call
+    await until(() => router.px.connected)
+    expect(router.userClosed).to.equal(false)
+    await router.reloadConfig()
+    expect(router.mode).to.equal('mqtt')
+  })
+
+  it('openConnection() re-reads the config: a change made while closed is applied', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp({ config: { realtime_transport: 'phoenix', realtime_url: 'wss://gw.example.com', broker_url: 'realtime-disabled.invalid', enable_realtime: false } })
+    const mq = fakeMqtt()
+    router = new RealtimeRouter(fakeCore(http), mq, { transport: 'both', ...fastOpts(gw), transportChangeJitterMs: 0 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    await router.closeConnection()
+    await router.openConnection()
+    await until(() => router.mode === 'phoenix', 2000)
+    expect(router.mode).to.equal('phoenix')
+  })
+
+  it('two reloads at once read the config once', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp({ config: { realtime_transport: 'both', realtime_url: 'wss://gw.example.com' } })
+    router = new RealtimeRouter(fakeCore(http), fakeMqtt(), { transport: 'both', ...fastOpts(gw), transportChangeJitterMs: 0 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    const before = http.calls.filter((c) => c === 'api/v2/sdk/config').length
+    await Promise.all([router.reloadConfig(), router.reloadConfig()])
+    expect(http.calls.filter((c) => c === 'api/v2/sdk/config').length - before).to.equal(1)
+  })
+})

@@ -78,6 +78,7 @@ export class RealtimeRouter {
     this.timeoutMs = opts.timeoutMs || 10000
     // the app called closeConnection(): no timer may reopen a transport
     this.userClosed = false
+    this.reloading = false // a /sdk/config read is in flight
     this.px =
       opts.phoenixAdapter ||
       new PhoenixAdapter(core, {
@@ -206,6 +207,8 @@ export class RealtimeRouter {
     this.userClosed = false
     if (this.mode !== 'phoenix') await this.mq.openConnection()
     if (this.loggedIn) this.px.start()
+    // a transport change may have come while closed: let the config decide
+    if (this.loggedIn) this.reloadConfig()
   }
 
   async closeConnection() {
@@ -221,6 +224,8 @@ export class RealtimeRouter {
 
   disconnect() {
     this.loggedIn = false
+    this.userClosed = false // a closed connection does not outlive the session
+    this.reloading = false
     this.session += 1
     this.timers.forEach((t) => clearTimeout(t))
     this.timers.clear()
@@ -240,6 +245,7 @@ export class RealtimeRouter {
   // #region user channel (login, token refresh)
   subscribeUserChannel() {
     this.mq.subscribeUserChannel()
+    this.userClosed = false // a login means: be connected
     this.loggedIn = true
     if (this.mode !== 'mqtt') this.px.start()
   }
@@ -352,8 +358,9 @@ export class RealtimeRouter {
    * is retried with backoff.
    */
   async reloadConfig() {
-    if (!this.loggedIn || this.reloadTimer != null) return
+    if (!this.loggedIn || this.reloadTimer != null || this.reloading) return
     const session = this.session
+    this.reloading = true
     let cfg = null
     try {
       const res = await withTimeout(this.core.HTTPAdapter.get(CONFIG_PATH), this.timeoutMs)
@@ -362,6 +369,7 @@ export class RealtimeRouter {
       this.logger('config reload failed', err && err.message)
     }
     if (session !== this.session || !this.loggedIn) return
+    this.reloading = false
     const transport = cfg && cfg.realtime_transport
     if (!TRANSPORTS.includes(transport)) {
       if (this.reloadAttempt < this.configRetry.length && this.loggedIn) {
