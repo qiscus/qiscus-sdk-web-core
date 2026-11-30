@@ -11,6 +11,7 @@ import AuthAdapter from './lib/adapters/auth'
 import UserAdapter from './lib/adapters/user'
 import RoomAdapter from './lib/adapters/room'
 import MqttAdapter from './lib/adapters/mqtt'
+import { createRealtimeAdapter } from './lib/adapters/realtime'
 import CustomEventAdapter from './lib/adapters/custom-event'
 import SyncAdapter from './lib/adapters/sync'
 import {
@@ -78,6 +79,13 @@ class QiscusSDK {
     // If the endpoint fails or returns no username, the SDK keeps connecting
     // anonymously exactly like before.
     this.enableMqttAuth = true
+    // Realtime transport of the app, from /sdk/config (`realtime_transport`,
+    // `realtime_url`): 'mqtt' (default, also for an older sdk-api without the
+    // fields), 'both' or 'phoenix' (qismo-realtime gateway). Set
+    // `enableRealtimeGateway: false` in init to stay on MQTT regardless.
+    this.enableRealtimeGateway = true
+    this.realtimeTransport = 'mqtt'
+    this.realtimeURL = ''
     this._loginGeneration = 0
     this._mqttCredentialsReady = null
     this.HTTPAdapter = null
@@ -187,6 +195,8 @@ class QiscusSDK {
     if (config.uploadURL) this.uploadURL = config.uploadURL
     if (config.enableMqttAuth != null)
       this.enableMqttAuth = config.enableMqttAuth === true
+    if (config.enableRealtimeGateway != null)
+      this.enableRealtimeGateway = config.enableRealtimeGateway === true
     if (config.sync) this.sync = config.sync
     if (config.mode) this.mode = config.mode
     if (config.syncInterval) this.syncInterval = config.syncInterval || 5000
@@ -313,6 +323,10 @@ class QiscusSDK {
             enableEventReport
           )
           this.extras = setterHelper(null, cfg.extras, configExtras)
+          if (typeof cfg.realtime_transport === 'string')
+            this.realtimeTransport = cfg.realtime_transport
+          if (typeof cfg.realtime_url === 'string')
+            this.realtimeURL = cfg.realtime_url
           this.enableSync = setterHelper(null, cfg.enable_sync, this.enableSync)
           this.enableSyncEvent = setterHelper(
             null,
@@ -352,12 +366,20 @@ class QiscusSDK {
 
     this._getMqttClientId = () => `${this.AppId}_${this.user_id}_${Date.now()}`
 
-    this.realtimeAdapter = new MqttAdapter(this.mqttURL, this, this.isLogin, {
+    const mqttAdapter = new MqttAdapter(this.mqttURL, this, this.isLogin, {
       brokerLbUrl: this.brokerLbUrl,
       enableLb: this.enableLb,
       shouldConnect: this.enableRealtime,
       getClientId: this._getMqttClientId,
     })
+    // an app on `mqtt` gets the MqttAdapter itself, exactly as before
+    this.realtimeAdapter =
+      this.enableRealtimeGateway === true
+        ? createRealtimeAdapter(this, mqttAdapter, {
+            transport: this.realtimeTransport,
+            url: this.realtimeURL,
+          })
+        : mqttAdapter
     this.realtimeAdapter.on('connected', () => {
       if (this.isLogin || !this.realtimeAdapter.connected) {
         this.last_received_comment_id = this.userData.last_comment_id
