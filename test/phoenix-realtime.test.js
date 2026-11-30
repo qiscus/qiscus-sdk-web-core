@@ -75,8 +75,11 @@ function fakeGateway({ refuse = () => false, joinReply = () => ({ status: 'ok', 
 /** Fake HTTPAdapter: socket tokens t1, t2, ...; room tokens rt-<room>. */
 function fakeHttp({ tokenStatus = () => 200, roomStatus = () => 200, config = {} } = {}) {
   const http = { calls: [], n: 0 }
+  http.token = 'user-token'
+  http.tokensSeen = []
   http.get = async (path) => {
     http.calls.push(path)
+    http.tokensSeen.push(http.token)
     if (path.startsWith('api/v2/sdk/realtime_token')) {
       const status = tokenStatus()
       if (status !== 200) throw Object.assign(new Error(`HTTP ${status}`), { status })
@@ -86,10 +89,17 @@ function fakeHttp({ tokenStatus = () => 200, roomStatus = () => 200, config = {}
     if (path.startsWith('api/v2/sdk/realtime_room_token')) {
       const room = path.split('room_id=')[1]
       const status = roomStatus(room)
-      if (status !== 200) throw Object.assign(new Error(`HTTP ${status}`), { status })
+      if (status !== 200) {
+        const headers = status === 429 ? { 'retry-after': '0' } : {}
+        throw Object.assign(new Error(`HTTP ${status}`), { status, response: { headers } })
+      }
       return { body: { results: { token: `rt-${room}`, room_id: Number(room) } } }
     }
-    if (path === 'api/v2/sdk/config') return { body: { results: config } }
+    if (path === 'api/v2/sdk/config') {
+      const c = typeof config === 'function' ? config() : config
+      if (c instanceof Error) throw c
+      return { body: { results: c } }
+    }
     throw new Error(`unexpected ${path}`)
   }
   return http
@@ -149,6 +159,8 @@ const fastOpts = (gw) => ({
   url: 'wss://gw.example.com',
   WebSocket: gw.WebSocket,
   reconnectStepsMs: [5, 5, 5],
+  firstReconnectSpreadMs: 5,
+  reconnectSyncJitterMs: 0,
   random: () => 0,
   heartbeatMs: 60000,
   timeoutMs: 500,
@@ -536,5 +548,156 @@ describe('phoenix realtime: RealtimeRouter', () => {
     expect(router.mqtt).to.equal(mq.mqtt)
     router.subscribe('r/1/1/e')
     expect(mq.calls.find((c) => c[0] === 'subscribe')).to.deep.equal(['subscribe', 'r/1/1/e'])
+  })
+})
+
+describe('phoenix realtime: hardening (attacker pass findings)', () => {
+  let px, router
+  afterEach(() => {
+    if (px) px.stop()
+    if (router) router.px.stop()
+    px = router = null
+  })
+
+  it('#1 a 429 / 5xx room token answer is retried, a membership refusal is final', async () => {
+    const gw = fakeGateway()
+    let busy = 2
+    const http = fakeHttp({ roomStatus: (room) => (room === '9' ? 422 : room === '42' && busy-- > 0 ? 429 : room === '43' && busy >= 0 ? 503 : 200) })
+    px = new PhoenixAdapter(fakeCore(http), fastOpts(gw))
+    px.start()
+    await until(() => px.connected)
+    px.subscribeRoom(9)
+    px.subscribeRoom(42)
+    await until(() => px.socket.isJoined('room:42'), 2000)
+    expect(px.rooms.has('42')).to.equal(true)
+    expect(http.calls.filter((c) => c.includes('room_id=42')).length).to.equal(3)
+    expect(px.rooms.has('9')).to.equal(false)
+    expect(px.roomRetry.has('9')).to.equal(false) // #9: no entry left behind
+  })
+
+  it('#1 room tokens are fetched one at a time', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp()
+    let inFlight = 0
+    let maxInFlight = 0
+    const get = http.get
+    http.get = async (path) => {
+      if (!path.includes('room_id=')) return get(path)
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await tick(3)
+      try {
+        return await get(path)
+      } finally {
+        inFlight -= 1
+      }
+    }
+    px = new PhoenixAdapter(fakeCore(http), fastOpts(gw))
+    ;[1, 2, 3, 4, 5].forEach((r) => px.subscribeRoom(r))
+    px.start()
+    await until(() => [1, 2, 3, 4, 5].every((r) => px.socket.isJoined(`room:${r}`)), 2000)
+    expect(maxInFlight).to.equal(1)
+  })
+
+  it('#2 a user channel that keeps crashing reconnects WITH backoff', async () => {
+    const gw = fakeGateway()
+    px = new PhoenixAdapter(fakeCore(fakeHttp()), { ...fastOpts(gw), stableMs: 60000 })
+    px.start()
+    await until(() => px.connected)
+    for (let i = 1; i <= 3; i += 1) {
+      gw.last().push('user:me', 'phx_error', {})
+      await until(() => gw.sockets.length === i + 1 && px.connected)
+    }
+    // the backoff kept growing: it only resets after stableMs of health
+    expect(px.attempt).to.equal(3)
+  })
+
+  it('#4 after a live socket closes, the first reconnect is spread', async () => {
+    const gw = fakeGateway()
+    px = new PhoenixAdapter(fakeCore(fakeHttp()), { ...fastOpts(gw), firstReconnectSpreadMs: 150, random: () => 1 })
+    px.start()
+    await until(() => px.connected)
+    const t0 = Date.now()
+    gw.last().serverClose()
+    await until(() => gw.sockets.length === 2 && px.connected, 2000)
+    expect(Date.now() - t0).to.be.at.least(140)
+  })
+
+  const makeRouter = (transport, http) => {
+    const gw = fakeGateway()
+    const mq = fakeMqtt()
+    const core = fakeCore(http)
+    router = new RealtimeRouter(core, mq, { transport, ...fastOpts(gw), transportChangeJitterMs: 0, configRetryMs: [5, 5, 5] })
+    return { gw, mq, core }
+  }
+
+  it('#3 a transport_changed event cannot steer the URL or transport; only /sdk/config does', async () => {
+    let cfg = new Error('config down')
+    const http = fakeHttp({ config: () => cfg })
+    const { gw, mq } = makeRouter('both', http)
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    gw.last().push('user:me', 'transport_changed', { payload: JSON.stringify({ transport: 'phoenix', realtime_url: 'wss://evil.example.net' }) })
+    await until(() => http.calls.filter((c) => c === 'api/v2/sdk/config').length >= 2)
+    expect(router.mode).to.equal('both')
+    expect(router.px.url).to.equal('wss://gw.example.com')
+    expect(mq.calls.map((c) => c[0])).to.not.include('closeConnection')
+    cfg = { realtime_transport: 'phoenix', realtime_url: 'wss://gw.example.com', enable_realtime: false }
+    await until(() => router.mode === 'phoenix', 2000)
+    expect(router.px.url).to.equal('wss://gw.example.com')
+  })
+
+  it('#6 dedup keys on the server id per room; edits and typing repeats are not dropped', async () => {
+    const { gw, mq } = makeRouter('both', fakeHttp())
+    const got = []
+    router.on('new-message', (m) => got.push(`m:${m.room_id}:${m.id}`))
+    router.on('message:updated', (m) => got.push(`u:${m.id}:${m.extras && m.extras.v}`))
+    router.on('typing', (t) => got.push(`t:${t.message}`))
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    mq.emit('new-message', { id: 1, room_id: 5, unique_temp_id: 'same' })
+    mq.emit('new-message', { id: 2, room_id: 6, unique_temp_id: 'same' }) // other message, same caller id
+    mq.emit('new-message', { id: 1, room_id: 5, unique_temp_id: 'same' }) // duplicate
+    mq.emit('message:updated', { id: 1, message: 'x', extras: { v: 1 } })
+    mq.emit('message:updated', { id: 1, message: 'x', extras: { v: 2 } }) // extras-only edit
+    mq.emit('typing', { roomId: '42', userId: 'c', message: '1' })
+    await tick(320)
+    mq.emit('typing', { roomId: '42', userId: 'c', message: '0' })
+    await tick(320)
+    mq.emit('typing', { roomId: '42', userId: 'c', message: '1' })
+    await tick(5)
+    expect(got).to.deep.equal(['m:5:1', 'm:6:2', 'u:1:1', 'u:1:2', 't:1', 't:0', 't:1'])
+  })
+
+  it('#7 after a token refresh the socket token is asked with the NEW user token', async () => {
+    const http = fakeHttp()
+    const { gw } = makeRouter('both', http)
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    // what core does: onTokenRefreshed (this) runs before HTTPAdapter.setToken
+    router.unsusbcribeUserChannelByToken('old')
+    router.subscribeUserChannelByToken('new')
+    http.token = 'new'
+    await until(() => gw.sockets.length === 2 && router.px.connected)
+    const idx = http.calls.lastIndexOf('api/v2/sdk/realtime_token')
+    expect(http.tokensSeen[idx]).to.equal('new')
+  })
+
+  it('#8 logout cancels pending transport moves and forgets rooms', async () => {
+    const http = fakeHttp({ config: { realtime_transport: 'mqtt', broker_url: 'wss://b.example.com:1886/mqtt', enable_realtime: true } })
+    const gw = fakeGateway()
+    const mq = fakeMqtt()
+    router = new RealtimeRouter(fakeCore(http), mq, { transport: 'phoenix', ...fastOpts(gw), random: () => 1, transportChangeJitterMs: 50 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeTyping()
+    gw.last().push('user:me', 'transport_changed', { payload: JSON.stringify({ transport: 'mqtt' }) })
+    await tick(5)
+    router.disconnect()
+    await tick(80)
+    expect(router.mode).to.equal('phoenix')
+    expect(mq.calls.map((c) => c[0])).to.not.include('openConnection')
+    expect(router.px.rooms.size).to.equal(0)
+    expect(router.px.everConnected).to.equal(false)
   })
 })

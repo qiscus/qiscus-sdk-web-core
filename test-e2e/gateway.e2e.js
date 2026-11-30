@@ -8,6 +8,7 @@
 import crypto from 'crypto'
 import net from 'net'
 import PhoenixAdapter from '../src/lib/adapters/phoenix'
+import PhoenixSocket from '../src/lib/adapters/phoenix-socket'
 import { RealtimeRouter } from '../src/lib/adapters/realtime'
 
 const SECRET = process.env.REALTIME_TOKEN_SECRET
@@ -63,10 +64,12 @@ function user(uid, port) {
   const userToken = `user-token-${uid}-${crypto.randomBytes(4).toString('hex')}`
   const http = {
     tokens: [],
+    tokenTimes: [],
     async get(path) {
       if (path.startsWith('api/v2/sdk/realtime_token')) {
         const t = sign({ k: 'socket', app: APP, uid, sub: email, th: sha(http.userToken) })
         http.tokens.push(t)
+        http.tokenTimes.push(Date.now())
         return { body: { results: { token: t, url: `ws://127.0.0.1:${http.port}` } } }
       }
       if (path.startsWith('api/v2/sdk/realtime_room_token')) {
@@ -156,26 +159,49 @@ function noMqtt() {
   check('customer typing (node2) reaches the agent on node1', await until(() => gotA.some(([n, d]) => n === 'typing' && d.userId === b.email)))
 
   // revoke: deny key + control event, as sdk-api does on a token reset
+  // negative cases against the real gateway, with the SDK's own socket client
+  const raw = async (port, token) => {
+    const s = new PhoenixSocket({ timeoutMs: 3000 })
+    try {
+      await s.connect(`ws://127.0.0.1:${port}/socket/websocket?token=${encodeURIComponent(token)}&vsn=2.0.0`)
+      return s
+    } catch (_) {
+      return null
+    }
+  }
+  check('a socket token the SDK already used is refused on node1 (replay)', (await raw(4101, a.http.tokens[0])) === null)
+  check('... and on node2', (await raw(4102, a.http.tokens[0])) === null)
+  const fresh = await raw(4101, sign({ k: 'socket', app: APP, uid: 903, sub: 'u903@e2e.test', th: sha('t903') }))
+  check('a fresh token for another user opens', fresh != null)
+  const joinWith = (s, topic, token) => s.join(topic, { token }).then(() => 'joined', () => 'refused')
+  check('a room token for room 778 cannot join room:777', (await joinWith(fresh, 'room:777', sign({ k: 'room', app: APP, uid: 903, sub: 'u903@e2e.test', room: 778 }))) === 'refused')
+  check("another user's room token cannot join on this socket", (await joinWith(fresh, 'room:777', sign({ k: 'room', app: APP, uid: 902, sub: b.email, room: 777 }))) === 'refused')
+  check('a room token of another app cannot join', (await joinWith(fresh, 'room:777', sign({ k: 'room', app: 'other-app', uid: 903, sub: 'u903@e2e.test', room: 777 }))) === 'refused')
+  fresh.close()
+
   const before = a.http.tokens.length
   const closedAt = []
   routerA.px.on('close', () => closedAt.push(Date.now()))
-  await redis('SET', `rtdeny:u:${APP}:901`, String(Date.now()), 'EX', '900')
+  const revokedAt = Date.now()
+  await redis('SET', `rtdeny:u:${APP}:901`, String(revokedAt), 'EX', '900')
   await publish('ctl/user_revoked', JSON.stringify({ user_id: 901, at: Date.now() }))
   check('a revoke closes the agent socket', await until(() => closedAt.length >= 1))
   check(
     'the SDK reconnects with a FRESH token (issued after the revoke) and is live again',
     await until(() => routerA.connected && a.http.tokens.length > before, 8000)
   )
+  check('the reconnect token was issued after the revoke', a.http.tokenTimes[a.http.tokenTimes.length - 1] > revokedAt)
   check('no socket token was ever used twice', new Set(a.http.tokens).size === a.http.tokens.length)
   check('the room is rejoined after the reconnect', await until(() => routerA.px.socket.isJoined('room:777')))
   await publish(`tok:${a.th()}/c`, JSON.stringify({ id: 2, unique_temp_id: 'm2', message: 'after revoke', room_id: 777 }))
   check('messages flow again after the reconnect', await until(() => gotA.some(([n, d]) => n === 'new-message' && d.unique_temp_id === 'm2')))
 
-  // token refresh: the gateway routes by the user token; the SDK must reconnect
+  // token refresh, in core's order: the callback runs BEFORE the HTTP
+  // adapter has the new user token (the router defers its reconnect)
+  routerA.unsusbcribeUserChannelByToken('old')
+  routerA.subscribeUserChannelByToken('new')
   a.http.userToken = a.http.userToken + '-refreshed'
   a.core.userData.token = a.http.userToken
-  routerA.unsusbcribeUserChannelByToken('old')
-  routerA.subscribeUserChannelByToken(a.http.userToken)
   await sleep(300)
   check('after a token refresh the socket is live on the new token', await until(() => routerA.connected))
   await publish(`tok:${a.th()}/c`, JSON.stringify({ id: 3, unique_temp_id: 'm3', message: 'new token', room_id: 777 }))
