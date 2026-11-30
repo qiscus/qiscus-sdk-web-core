@@ -19,7 +19,7 @@ export const RECONNECT_SYNC_JITTER_MS = 3000
 // a pod whose route table lags: both retry (404 also re-reads the config).
 const ROOM_REFUSED = [400]
 
-function withTimeout(promise, ms) {
+export function withTimeout(promise, ms) {
   let t = null
   const timeout = new Promise((_, reject) => {
     t = setTimeout(() => reject(new Error(`timeout after ${ms}ms`)), ms)
@@ -251,7 +251,9 @@ export default class PhoenixAdapter {
   }
 
   async _fetchSocketToken() {
-    const res = await this.getHttp().get(REALTIME_TOKEN_PATH)
+    // bounded like the room tokens: a request that never answers (sleep/wake,
+    // captive portal) must not leave the adapter "connecting" forever
+    const res = await withTimeout(this.getHttp().get(REALTIME_TOKEN_PATH), this.timeoutMs)
     const results = res && res.body && res.body.results
     if (results == null || typeof results.token !== 'string') {
       throw new Error('realtime token missing in response')
