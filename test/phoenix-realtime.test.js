@@ -802,3 +802,84 @@ describe('phoenix realtime: re-check follow-ups', () => {
     expect(px.roomRetry.has('42')).to.equal(false)
   })
 })
+
+describe('phoenix realtime: backport review findings (also on 2.17)', () => {
+  let px
+  let router
+  afterEach(() => {
+    if (px) px.stop()
+    if (router) router.px.stop()
+    px = null
+    router = null
+  })
+
+  it('a hanging socket-token request times out and the adapter reconnects', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp()
+    const get = http.get
+    let hung = false
+    http.get = (path) => {
+      if (path.startsWith('api/v2/sdk/realtime_token') && !hung) {
+        hung = true
+        return new Promise(() => {}) // never answers
+      }
+      return get(path)
+    }
+    px = new PhoenixAdapter(fakeCore(http), { ...fastOpts(gw), timeoutMs: 100 })
+    px.start()
+    expect(await until(() => px.connected, 2000)).to.not.equal(false)
+    expect(px.connected).to.equal(true)
+    expect(hung).to.equal(true)
+  })
+
+  it('a hanging /sdk/config read times out instead of blocking later reloads', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp({ config: { realtime_transport: 'mqtt', realtime_url: '' } })
+    const get = http.get
+    let hung = 0
+    http.get = (path) => {
+      if (path === 'api/v2/sdk/config' && hung === 0) {
+        hung += 1
+        return new Promise(() => {})
+      }
+      return get(path)
+    }
+    const mq = fakeMqtt()
+    router = new RealtimeRouter(fakeCore(http), mq, { transport: 'both', ...fastOpts(gw), timeoutMs: 100, configRetryMs: [10, 10], transportChangeJitterMs: 0 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.reloadConfig()
+    await until(() => router.mode === 'mqtt', 2000)
+    expect(router.mode).to.equal('mqtt')
+  })
+
+  it('closeConnection() stays closed: a pending transport move does not reopen anything', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp({ config: { realtime_transport: 'both', realtime_url: 'wss://gw.example.com', broker_url: 'broker.example.com', enable_realtime: true } })
+    const mq = fakeMqtt()
+    router = new RealtimeRouter(fakeCore(http), mq, { transport: 'phoenix', ...fastOpts(gw), transportChangeJitterMs: 50, random: () => 1 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    gw.last().push('user:me', 'transport_changed', { payload: JSON.stringify({ transport: 'both' }) })
+    await tick(5)
+    await router.closeConnection()
+    await tick(120)
+    expect(router.mode).to.equal('phoenix')
+    expect(router.px.connected).to.equal(false)
+    expect(mq.calls.map((c) => c[0])).to.not.include('openConnection')
+    await router.openConnection()
+    await until(() => router.px.connected)
+    expect(router.px.connected).to.equal(true)
+  })
+
+  it('on phoenix, MQTT that comes back by itself (in-flight LB reconnect) is closed again', async () => {
+    const gw = fakeGateway()
+    const mq = fakeMqtt()
+    router = new RealtimeRouter(fakeCore(fakeHttp()), mq, { transport: 'phoenix', ...fastOpts(gw), transportChangeJitterMs: 0 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    mq.emit('connected')
+    await tick(5)
+    expect(mq.calls.map((c) => c[0])).to.include('closeConnection')
+  })
+})

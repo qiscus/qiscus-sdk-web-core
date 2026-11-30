@@ -1,5 +1,5 @@
 import mitt from 'mitt'
-import PhoenixAdapter, { buildSocketUrl } from './phoenix'
+import PhoenixAdapter, { buildSocketUrl, withTimeout } from './phoenix'
 
 export const TRANSPORTS = ['mqtt', 'both', 'phoenix']
 export const DISABLED_BROKER_HOST = 'realtime-disabled.invalid'
@@ -75,6 +75,9 @@ export class RealtimeRouter {
     this.configRetry = opts.configRetryMs || CONFIG_RETRY_MS
     this.reloadAttempt = 0
     this.reloadTimer = null
+    this.timeoutMs = opts.timeoutMs || 10000
+    // the app called closeConnection(): no timer may reopen a transport
+    this.userClosed = false
     this.px =
       opts.phoenixAdapter ||
       new PhoenixAdapter(core, {
@@ -99,6 +102,14 @@ export class RealtimeRouter {
         if (this.mode !== 'phoenix') this.emit(name, data)
       })
       this.px.on(name, (data) => this.emit(name, data))
+    })
+    // on `phoenix` MQTT must stay closed: an MQTT LB reconnect that was
+    // already in flight when the tab moved to phoenix can still bring it back
+    this.mq.on('connected', () => {
+      if (this.mode === 'phoenix' && this.mq.mqtt != null) {
+        this.logger('MQTT came back while on phoenix: closing it')
+        this.mq.closeConnection().catch(() => {})
+      }
     })
     this.px.on('resync', ({ jitterMs }) => this._resync(jitterMs))
     // the event's own fields are NOT used: only /sdk/config decides
@@ -186,16 +197,24 @@ export class RealtimeRouter {
 
   // #region connection
   connect() {
+    this.userClosed = false
     if (this.mode !== 'phoenix') this.mq.connect()
     if (this.loggedIn) this.px.start()
   }
 
   async openConnection() {
+    this.userClosed = false
     if (this.mode !== 'phoenix') await this.mq.openConnection()
     if (this.loggedIn) this.px.start()
   }
 
   async closeConnection() {
+    // stays closed: pending transport moves / config retries must not reopen
+    this.userClosed = true
+    this.timers.forEach((t) => clearTimeout(t))
+    this.timers.clear()
+    if (this.reloadTimer != null) clearTimeout(this.reloadTimer)
+    this.reloadTimer = null
     if (this.mq.mqtt != null) await this.mq.closeConnection()
     this.px.stop()
   }
@@ -337,7 +356,7 @@ export class RealtimeRouter {
     const session = this.session
     let cfg = null
     try {
-      const res = await this.core.HTTPAdapter.get(CONFIG_PATH)
+      const res = await withTimeout(this.core.HTTPAdapter.get(CONFIG_PATH), this.timeoutMs)
       cfg = res && res.body && res.body.results
     } catch (err) {
       this.logger('config reload failed', err && err.message)
@@ -360,7 +379,7 @@ export class RealtimeRouter {
   }
 
   applyTransport(next, url, cfg = null) {
-    if (!this.loggedIn) return
+    if (!this.loggedIn || this.userClosed) return
     const prev = this.mode
     if (url && wantsGateway(next, url, this.px.allowInsecure)) {
       this.url = url
