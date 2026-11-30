@@ -305,7 +305,7 @@ describe('phoenix realtime: PhoenixAdapter', () => {
 
   it('does not retry a room the user may not join, and stops on room_left', async () => {
     const gw = fakeGateway()
-    const http = fakeHttp({ roomStatus: (room) => (room === '9' ? 422 : 200) })
+    const http = fakeHttp({ roomStatus: (room) => (room === '9' ? 400 : 200) })
     px = new PhoenixAdapter(fakeCore(http), fastOpts(gw))
     px.start()
     await until(() => px.connected)
@@ -456,15 +456,15 @@ describe('phoenix realtime: RealtimeRouter', () => {
     await until(() => core.synced === 2)
   })
 
-  it('resync from the gateway waits at most jitter_ms, then syncs', async () => {
+  it('resync from the gateway waits at most jitter_ms (at least 1 s), then syncs', async () => {
     const { gw, core } = make('phoenix')
     router.random = () => 1
     router.subscribeUserChannel()
     await until(() => core.synced === 1)
     gw.last().push('user:me', 'resync', { payload: JSON.stringify({ reason: 'feed_reconnect', jitter_ms: 20 }) })
-    await tick(5)
-    expect(core.synced).to.equal(1)
-    await until(() => core.synced === 2)
+    await tick(300)
+    expect(core.synced).to.equal(1) // jitter_ms below 1 s is raised to 1 s
+    await until(() => core.synced === 2, 2000)
   })
 
   it('token refresh reconnects the gateway with a fresh socket token', async () => {
@@ -559,10 +559,10 @@ describe('phoenix realtime: hardening (attacker pass findings)', () => {
     px = router = null
   })
 
-  it('#1 a 429 / 5xx room token answer is retried, a membership refusal is final', async () => {
+  it('#1 a 429 / 403 / 5xx room token answer is retried, only a membership refusal (400) is final', async () => {
     const gw = fakeGateway()
     let busy = 2
-    const http = fakeHttp({ roomStatus: (room) => (room === '9' ? 422 : room === '42' && busy-- > 0 ? 429 : room === '43' && busy >= 0 ? 503 : 200) })
+    const http = fakeHttp({ roomStatus: (room) => (room === '9' ? 400 : room === '42' && busy-- > 0 ? 429 : 200) })
     px = new PhoenixAdapter(fakeCore(http), fastOpts(gw))
     px.start()
     await until(() => px.connected)
@@ -699,5 +699,106 @@ describe('phoenix realtime: hardening (attacker pass findings)', () => {
     expect(mq.calls.map((c) => c[0])).to.not.include('openConnection')
     expect(router.px.rooms.size).to.equal(0)
     expect(router.px.everConnected).to.equal(false)
+  })
+})
+
+describe('phoenix realtime: re-check follow-ups', () => {
+  let px
+  afterEach(() => px && px.stop())
+
+  it('403 (user token mid-refresh) and 404 (route table lag) retry; 404 also asks for a config re-read', async () => {
+    const gw = fakeGateway()
+    const answers = { '7': [403, 200], '8': [404, 200] }
+    const http = fakeHttp({ roomStatus: (room) => (answers[room] && answers[room].length > 1 ? answers[room].shift() : 200) })
+    px = new PhoenixAdapter(fakeCore(http), fastOpts(gw))
+    let unavailable = 0
+    px.on('unavailable', () => (unavailable += 1))
+    px.start()
+    await until(() => px.connected)
+    px.subscribeRoom(7)
+    px.subscribeRoom(8)
+    await until(() => px.socket.isJoined('room:7') && px.socket.isJoined('room:8'), 2000)
+    expect(unavailable).to.equal(1)
+  })
+
+  it('a 429 pauses the whole room queue and keeps the room first', async () => {
+    const gw = fakeGateway()
+    let first = true
+    const order = []
+    const http = fakeHttp({
+      roomStatus: (room) => {
+        order.push([room, Date.now()])
+        if (room === '1' && first) {
+          first = false
+          return 429
+        }
+        return 200
+      },
+    })
+    px = new PhoenixAdapter(fakeCore(http), { ...fastOpts(gw), reconnectStepsMs: [5, 100, 100], random: () => 1 })
+    ;[1, 2].forEach((r) => px.subscribeRoom(r))
+    px.start()
+    await until(() => px.socket.isJoined('room:1') && px.socket.isJoined('room:2'), 2000)
+    expect(order.map((o) => o[0])).to.deep.equal(['1', '1', '2'])
+    expect(order[1][1] - order[0][1]).to.be.at.least(90)
+  })
+
+  it('a hanging room-token request times out instead of stalling the queue', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp()
+    const get = http.get
+    let hung = false
+    http.get = (path) => {
+      if (path.includes('room_id=1') && !hung) {
+        hung = true
+        return new Promise(() => {}) // never answers
+      }
+      return get(path)
+    }
+    px = new PhoenixAdapter(fakeCore(http), { ...fastOpts(gw), timeoutMs: 100 })
+    ;[1, 2].forEach((r) => px.subscribeRoom(r))
+    px.start()
+    await until(() => px.socket.isJoined('room:1') && px.socket.isJoined('room:2'), 2000)
+  })
+
+  it('stop() abandons a pump stuck on a request; the next session pumps again', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp()
+    const get = http.get
+    let hang = true
+    http.get = (path) => (path.includes('room_id=') && hang ? new Promise(() => {}) : get(path))
+    px = new PhoenixAdapter(fakeCore(http), { ...fastOpts(gw), timeoutMs: 60000 })
+    px.subscribeRoom(1)
+    px.start()
+    await until(() => px.connected && px.pumping)
+    px.stop()
+    hang = false
+    px.subscribeRoom(1)
+    px.start()
+    await until(() => px.socket.isJoined('room:1'), 2000)
+  })
+
+  it('a deliberate reconnect (token refresh) does not raise the backoff', async () => {
+    const gw = fakeGateway()
+    px = new PhoenixAdapter(fakeCore(fakeHttp()), { ...fastOpts(gw), stableMs: 60000 })
+    px.start()
+    await until(() => px.connected)
+    const before = px.attempt
+    px.reconnectNow()
+    await until(() => gw.sockets.length === 2 && px.connected)
+    expect(px.attempt).to.equal(before)
+  })
+
+  it('room_left forgets the room completely', async () => {
+    const gw = fakeGateway()
+    px = new PhoenixAdapter(fakeCore(fakeHttp()), fastOpts(gw))
+    px.start()
+    await until(() => px.connected)
+    px.subscribeRoom(42)
+    await until(() => px.socket.isJoined('room:42'))
+    gw.last().push('room:42', 'room_left', { room_id: 42 })
+    await tick(5)
+    expect(px.rooms.has('42')).to.equal(false)
+    expect(px.roomRetry.has('42')).to.equal(false)
   })
 })

@@ -70,6 +70,7 @@ export class RealtimeRouter {
     this.seen = new Map() // dedup key -> expiry (ms)
     this.seenTtlMs = 60000
     this.loggedIn = false
+    this.session = 0 // bumped on logout: late answers of an old session are dropped
     this.timers = new Set()
     this.configRetry = opts.configRetryMs || CONFIG_RETRY_MS
     this.reloadAttempt = 0
@@ -101,7 +102,12 @@ export class RealtimeRouter {
     })
     this.px.on('resync', ({ jitterMs }) => this._resync(jitterMs))
     // the event's own fields are NOT used: only /sdk/config decides
-    this.px.on('transport-changed', () => this._later(this.jitterMs, () => this.reloadConfig()))
+    this.px.on('transport-changed', () =>
+      this._later(this.jitterMs, () => {
+        this.reloadAttempt = 0 // a new change gets the full retry budget
+        this.reloadConfig()
+      })
+    )
     this.px.on('unavailable', () => this.reloadConfig())
   }
 
@@ -196,6 +202,7 @@ export class RealtimeRouter {
 
   disconnect() {
     this.loggedIn = false
+    this.session += 1
     this.timers.forEach((t) => clearTimeout(t))
     this.timers.clear()
     if (this.reloadTimer != null) clearTimeout(this.reloadTimer)
@@ -327,6 +334,7 @@ export class RealtimeRouter {
    */
   async reloadConfig() {
     if (!this.loggedIn || this.reloadTimer != null) return
+    const session = this.session
     let cfg = null
     try {
       const res = await this.core.HTTPAdapter.get(CONFIG_PATH)
@@ -334,6 +342,7 @@ export class RealtimeRouter {
     } catch (err) {
       this.logger('config reload failed', err && err.message)
     }
+    if (session !== this.session || !this.loggedIn) return
     const transport = cfg && cfg.realtime_transport
     if (!TRANSPORTS.includes(transport)) {
       if (this.reloadAttempt < this.configRetry.length && this.loggedIn) {
