@@ -7,6 +7,9 @@ export const CONFIG_PATH = 'api/v2/sdk/config'
 // a transport change reaches every socket of the app at the same moment:
 // each client waits a random 0..this before it acts on it
 export const TRANSPORT_CHANGE_JITTER_MS = 5000
+// /sdk/config re-read after a transport change: retried on failure, and
+// nothing changes until it answers (a gateway event alone never moves a tab)
+export const CONFIG_RETRY_MS = [2000, 5000, 10000, 30000, 60000]
 
 // events both transports emit; in `both` each is delivered once
 const FORWARDED = [
@@ -67,6 +70,10 @@ export class RealtimeRouter {
     this.seen = new Map() // dedup key -> expiry (ms)
     this.seenTtlMs = 60000
     this.loggedIn = false
+    this.timers = new Set()
+    this.configRetry = opts.configRetryMs || CONFIG_RETRY_MS
+    this.reloadAttempt = 0
+    this.reloadTimer = null
     this.px =
       opts.phoenixAdapter ||
       new PhoenixAdapter(core, {
@@ -75,6 +82,9 @@ export class RealtimeRouter {
         allowInsecure: opts.allowInsecure,
         random: this.random,
         reconnectStepsMs: opts.reconnectStepsMs,
+        stableMs: opts.stableMs,
+        firstReconnectSpreadMs: opts.firstReconnectSpreadMs,
+        reconnectSyncJitterMs: opts.reconnectSyncJitterMs,
         heartbeatMs: opts.heartbeatMs,
         timeoutMs: opts.timeoutMs,
       })
@@ -90,9 +100,8 @@ export class RealtimeRouter {
       this.px.on(name, (data) => this.emit(name, data))
     })
     this.px.on('resync', ({ jitterMs }) => this._resync(jitterMs))
-    this.px.on('transport-changed', (data) =>
-      this._later(this.jitterMs, () => this.reloadConfig(data))
-    )
+    // the event's own fields are NOT used: only /sdk/config decides
+    this.px.on('transport-changed', () => this._later(this.jitterMs, () => this.reloadConfig()))
     this.px.on('unavailable', () => this.reloadConfig())
   }
 
@@ -140,7 +149,9 @@ export class RealtimeRouter {
     const exp = this.seen.get(key)
     if (exp != null && exp > now) return true
     // typing repeats the same value on purpose: short window
-    const ttl = key.startsWith('typing:') ? 1500 : this.seenTtlMs
+    // typing repeats values on purpose (1, 0, 1): only collapse the copy the
+    // other transport brings a moment later
+    const ttl = key.startsWith('typing:') ? 300 : this.seenTtlMs
     this.seen.set(key, now + ttl)
     return false
   }
@@ -185,7 +196,13 @@ export class RealtimeRouter {
 
   disconnect() {
     this.loggedIn = false
-    this.px.stop()
+    this.timers.forEach((t) => clearTimeout(t))
+    this.timers.clear()
+    if (this.reloadTimer != null) clearTimeout(this.reloadTimer)
+    this.reloadTimer = null
+    this.reloadAttempt = 0
+    this.seen.clear()
+    this.px.reset()
     if (this.mode !== 'phoenix' && this.mq.mqtt != null) this.mq.disconnect()
   }
 
@@ -205,7 +222,9 @@ export class RealtimeRouter {
     this.mq.subscribeUserChannelByToken(token)
     // the gateway routes user events by the user token the socket token was
     // signed for: after a token refresh the socket needs a fresh token
-    if (this.mode !== 'mqtt') this.px.reconnectNow()
+    // deferred: the token-refresh callback runs before the HTTP adapter has
+    // the new user token, and the socket token must be asked with the new one
+    if (this.mode !== 'mqtt') this._later(0, () => this.px.reconnectNow())
   }
 
   unsubscribeUserChannel() {
@@ -282,12 +301,15 @@ export class RealtimeRouter {
   // #region transport changes
   _later(maxMs, fn) {
     const delay = maxMs > 0 ? Math.round(this.random() * maxMs) : 0
-    setTimeout(fn, delay)
+    const t = setTimeout(() => {
+      this.timers.delete(t)
+      if (this.loggedIn) fn()
+    }, delay)
+    this.timers.add(t)
   }
 
   _resync(jitterMs) {
     this._later(jitterMs, () => {
-      if (!this.loggedIn) return
       try {
         this.core.synchronize()
         this.core.synchronizeEvent()
@@ -298,11 +320,13 @@ export class RealtimeRouter {
   }
 
   /**
-   * Re-reads /sdk/config and moves to the transport it names. The event's
-   * own fields are only a hint: the config is the source of truth (and the
-   * only source of the MQTT broker URL when coming back from `phoenix`).
+   * Re-reads /sdk/config and moves to the transport it names. Only the
+   * config decides (it carries sdk-api's allow-listed realtime_url and the
+   * MQTT broker URL); when it cannot be read, nothing changes and the read
+   * is retried with backoff.
    */
-  async reloadConfig(hint = {}) {
+  async reloadConfig() {
+    if (!this.loggedIn || this.reloadTimer != null) return
     let cfg = null
     try {
       const res = await this.core.HTTPAdapter.get(CONFIG_PATH)
@@ -310,13 +334,24 @@ export class RealtimeRouter {
     } catch (err) {
       this.logger('config reload failed', err && err.message)
     }
-    const transport = (cfg && cfg.realtime_transport) || hint.transport
-    if (!TRANSPORTS.includes(transport)) return
-    const url = (cfg && cfg.realtime_url) || hint.realtime_url || this.url
-    this.applyTransport(transport, url, cfg)
+    const transport = cfg && cfg.realtime_transport
+    if (!TRANSPORTS.includes(transport)) {
+      if (this.reloadAttempt < this.configRetry.length && this.loggedIn) {
+        const step = this.configRetry[this.reloadAttempt]
+        this.reloadAttempt += 1
+        this.reloadTimer = setTimeout(() => {
+          this.reloadTimer = null
+          this.reloadConfig()
+        }, Math.round(step * (0.5 + 0.5 * this.random())))
+      }
+      return
+    }
+    this.reloadAttempt = 0
+    this.applyTransport(transport, cfg.realtime_url, cfg)
   }
 
   applyTransport(next, url, cfg = null) {
+    if (!this.loggedIn) return
     const prev = this.mode
     if (url && wantsGateway(next, url, this.px.allowInsecure)) {
       this.url = url
@@ -358,14 +393,19 @@ export class RealtimeRouter {
 function dedupKey(name, data) {
   if (data == null) return null
   switch (name) {
-    case 'new-message':
-    case 'message:updated': {
-      const id = data.unique_temp_id || data.id || data.comment_id
+    case 'new-message': {
+      // the server id, per room: a caller-chosen unique id may repeat
+      const id = data.id != null ? data.id : data.comment_id
       if (id == null) return null
-      // an edit of the same message is a new event: include what changed
-      const stamp = name === 'message:updated' ? `:${data.updated_at || data.message || ''}` : ''
-      return `${name}:${id}${stamp}`
+      return `${name}:${data.room_id}:${id}`
     }
+    case 'message:updated':
+      // every edit is its own event: key on the whole payload
+      try {
+        return `${name}:${JSON.stringify(data)}`
+      } catch (_) {
+        return null
+      }
     case 'message-delivered':
     case 'message-read':
       return `${name}:${data.commentId}:${data.commentUniqueId}:${data.userId}`
