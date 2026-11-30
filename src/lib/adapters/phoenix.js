@@ -14,8 +14,18 @@ export const FIRST_RECONNECT_SPREAD_MS = 5000
 // the sync after a REconnect is spread over 0..this (/sdk/sync is not hit by
 // every tab in the same second)
 export const RECONNECT_SYNC_JITTER_MS = 3000
-// sdk-api answers these when the user may not join the room: final
-const ROOM_REFUSED = [400, 403, 404, 422]
+// sdk-api answers 400 when the user may not join the room (membership,
+// bad id): final. 403 is a bad/rotated USER token (refresh in flight) and 404
+// a pod whose route table lags: both retry (404 also re-reads the config).
+const ROOM_REFUSED = [400]
+
+function withTimeout(promise, ms) {
+  let t = null
+  const timeout = new Promise((_, reject) => {
+    t = setTimeout(() => reject(new Error(`timeout after ${ms}ms`)), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(t))
+}
 
 function retryAfterMs(err) {
   const h = err && err.response && err.response.headers
@@ -105,6 +115,8 @@ export default class PhoenixAdapter {
     this.live = false // user:me was joined on the socket that is (or was) open
     this.roomQueue = new Set() // rooms waiting for a token + join, one at a time
     this.pumping = false
+    this.pumpGen = 0 // a stop() abandons the running pump loop
+    this.timeoutMs = opts.timeoutMs || 10000
     this.emitter = mitt()
     this.wanted = false
     this.rooms = new Set() // room ids (strings) the SDK wants
@@ -161,6 +173,8 @@ export default class PhoenixAdapter {
     this.roomRetry.forEach((r) => clearTimeout(r.timer))
     this.roomRetry.clear()
     this.roomQueue.clear()
+    this.pumpGen += 1
+    this.pumping = false
     this.socket.close(1000, 'stop')
   }
 
@@ -181,10 +195,13 @@ export default class PhoenixAdapter {
   /** Drop the socket and connect again with a fresh token (token refreshed). */
   reconnectNow() {
     if (!this.wanted) return
+    const attempt = this.attempt
     this.gen += 1
     this.socket.close(1000, 'reconnect')
-    // after close: its close handler may have scheduled a retry
+    // after close: its close handler may have scheduled a retry (and counted
+    // it): a deliberate reconnect is not a failure
     this._clearReconnect()
+    this.attempt = attempt
     this.connecting = false
     this._connect()
   }
@@ -306,32 +323,41 @@ export default class PhoenixAdapter {
   async _pumpRooms() {
     if (this.pumping) return
     this.pumping = true
+    const pumpGen = this.pumpGen
     try {
-      while (this.roomQueue.size > 0) {
+      while (this.roomQueue.size > 0 && pumpGen === this.pumpGen) {
         const room = this.roomQueue.values().next().value
         this.roomQueue.delete(room)
-        await this._joinRoom(room)
+        const pauseMs = await this._joinRoom(room)
+        if (pauseMs > 0 && pumpGen === this.pumpGen) {
+          // throttled: the whole queue waits, not only this room
+          await new Promise((r) => setTimeout(r, pauseMs))
+        }
       }
     } finally {
-      this.pumping = false
+      if (pumpGen === this.pumpGen) this.pumping = false
     }
   }
 
+  /** @return {Promise<number>} ms the room queue should pause (429) */
   async _joinRoom(room) {
     const topic = `room:${room}`
-    if (!this.rooms.has(room) || this.socket.isJoined(topic)) return
+    if (!this.rooms.has(room) || this.socket.isJoined(topic)) return 0
     const gen = this.gen
     try {
-      const res = await this.getHttp().get(
-        `${REALTIME_ROOM_TOKEN_PATH}?room_id=${encodeURIComponent(room)}`
+      const res = await withTimeout(
+        this.getHttp().get(`${REALTIME_ROOM_TOKEN_PATH}?room_id=${encodeURIComponent(room)}`),
+        this.timeoutMs
       )
       const token = res && res.body && res.body.results && res.body.results.token
       if (typeof token !== 'string') throw new Error('room token missing')
-      if (gen !== this.gen || !this.rooms.has(room) || !this.connected) return
+      if (gen !== this.gen || !this.rooms.has(room) || !this.connected) return 0
       await this.socket.join(topic, { token })
       const prev = this.roomRetry.get(room)
       this.roomRetry.set(room, { attempt: prev ? prev.attempt : 0, timer: null, okAt: Date.now() })
+      return 0
     } catch (err) {
+      if (!this.wanted || gen !== this.gen) return 0
       const status = err && err.status
       // final: sdk-api says the user may not join (membership, bad id, app
       // not on the gateway) or the gateway refused the join. Anything else
@@ -339,18 +365,32 @@ export default class PhoenixAdapter {
       const refused = ROOM_REFUSED.includes(status) || (err && err.joinRefused === true)
       this.logger('room join failed', room, err && err.message)
       if (refused) {
-        this.rooms.delete(room)
-        const r = this.roomRetry.get(room)
-        if (r) clearTimeout(r.timer)
-        this.roomRetry.delete(room)
-        return
+        this._forgetRoom(room)
+        return 0
+      }
+      if (status === 404) this.emit('unavailable')
+      if (status === 429) {
+        // back to the head of the queue; the pump pauses for everyone
+        const step = this.steps[Math.min(1, this.steps.length - 1)]
+        const pause = Math.max(retryAfterMs(err), Math.round(step * (0.5 + 0.5 * this.random())))
+        this.roomQueue = new Set([room, ...this.roomQueue])
+        return pause
       }
       this._retryRoom(room, retryAfterMs(err))
+      return 0
     }
   }
 
+  _forgetRoom(room) {
+    this.rooms.delete(room)
+    this.roomQueue.delete(room)
+    const r = this.roomRetry.get(room)
+    if (r) clearTimeout(r.timer)
+    this.roomRetry.delete(room)
+  }
+
   _retryRoom(room, minDelayMs = 0) {
-    if (!this.rooms.has(room)) return
+    if (!this.wanted || !this.rooms.has(room)) return
     const prev = this.roomRetry.get(room)
     if (prev && prev.timer != null) return
     // the backoff resets only after the room stayed joined for stableMs
@@ -399,7 +439,8 @@ export default class PhoenixAdapter {
         return this.emit('transport-changed', parseInner(payload))
       case 'resync': {
         const inner = parseInner(payload)
-        const jitterMs = Number(inner.jitter_ms) > 0 ? Number(inner.jitter_ms) : 0
+        // at least 1 s: a resync reaches every socket of the app at once
+        const jitterMs = Math.max(1000, Number(inner.jitter_ms) > 0 ? Number(inner.jitter_ms) : 0)
         return this.emit('resync', { reason: inner.reason || 'gateway', jitterMs })
       }
       case 'phx_error':
@@ -426,7 +467,7 @@ export default class PhoenixAdapter {
         return M.roomTypingHandler.call(this, `r/${room}/typing`, body)
       case 'room_left':
         // removed from the room: stop wanting it (the server closes the channel)
-        this.rooms.delete(room)
+        this._forgetRoom(room)
         return undefined
       case 'phx_error':
       case 'phx_close':
