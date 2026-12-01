@@ -52,6 +52,18 @@ qiscus.init({
 });
 ```
 
+## Authenticated realtime connection
+After `setUser` / `setUserWithIdentityToken`, the SDK reads the broker credentials from
+`GET api/v2/sdk/mqtt_config` (3 second timeout) and connects to the broker once with them.
+If the request fails, times out, or returns an empty username, it connects anonymously
+like before. `setUser` does not wait for this request. The broker URL does not change:
+the `url` field of the response is ignored.
+
+This is enabled by default. To turn it off, call this before logging in:
+```
+qiscus.enableMqttAuth(false)
+```
+
 ## Authentication with `UserId` and `UserKey`
 ```
 qiscus.setUser(userId, key, displayName, avatarURL); 

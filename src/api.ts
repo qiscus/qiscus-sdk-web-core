@@ -574,5 +574,7 @@ export const updateMessage: ApiRequest<
   })
 )
 
+export const getMqttConfig: ApiRequest<withCredentials> = compose(useGetUrl('/mqtt_config'), useCredentials())
+
 export const getMqttNode = (s: Storage): ApiRequest<withCredentials> =>
   compose(useGetUrl(s.getBrokerLbUrl()), useCredentials())
