@@ -69,6 +69,8 @@ export const storageFactory = () => {
 
     getDebugEnabled: makeGetter<boolean>('is-debug-enabled', false),
     setDebugEnabled: makeSetter<boolean>('is-debug-enabled'),
+    getMqttAuthEnabled: makeGetter<boolean>('is-mqtt-auth-enabled', true),
+    setMqttAuthEnabled: makeSetter<boolean>('is-mqtt-auth-enabled'),
     getBrokerLbEnabled: makeGetter<boolean>('is-broker-lb-enabled', true),
     setBrokerLbEnabled: makeSetter<boolean>('is-broker-lb-enabled'),
 

@@ -230,6 +230,16 @@ export default class Qiscus {
       .compose(toCallbackOrPromise<void>(callback))
   }
 
+  /**
+   * Authenticate the realtime (MQTT) connection with the credentials from
+   * `GET api/v2/sdk/mqtt_config`. Enabled by default. When the endpoint fails
+   * or returns no username, the SDK connects anonymously like before.
+   * Call before `setUser` / `setUserWithIdentityToken`.
+   */
+  enableMqttAuth(enable: boolean): void {
+    this.storage.setMqttAuthEnabled(enable === true)
+  }
+
   setCustomHeader(headers: Record<string, string>): void {
     this.storage.setCustomHeaders(headers)
   }
@@ -279,7 +289,7 @@ export default class Qiscus {
       .compose(flattenConcurrently)
       .compose(
         tap(() => {
-          this.realtimeAdapter.mqtt.conneck()
+          void this.realtimeAdapter.mqtt.connectAfterLogin()
           this.realtimeAdapter.mqtt.subscribeUser(this.storage.getToken())
         })
       )
@@ -490,7 +500,7 @@ export default class Qiscus {
       .compose(flattenConcurrently)
       .compose(
         tap(() => {
-          this.realtimeAdapter.mqtt.conneck()
+          void this.realtimeAdapter.mqtt.connectAfterLogin()
           this.realtimeAdapter.mqtt.subscribeUser(this.storage.getToken())
         })
       )

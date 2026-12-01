@@ -15,6 +15,7 @@ import { Storage } from '../storage'
 import { tryCatch, wrapP, getOrThrow } from '../utils/try-catch'
 import * as Api from '../api'
 import { Provider } from '../provider'
+import { fetchMqttCredentials, MqttCredentials } from './mqtt-credentials'
 
 const reNewMessage = /^([\w]+)\/c/i
 const reNotification = /^([\w]+)\/n/i
@@ -121,6 +122,15 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
   let mqtt: _MqttClient | undefined = undefined
   let cacheUrl: string = s.getBrokerUrl()
   let shouldConnect = true
+  // null = connect anonymously (behavior before mqtt_config support)
+  let credentials: MqttCredentials | null = null
+  // Bumped on every login / clear / close, so a late mqtt_config response from
+  // an older session never opens a connection.
+  let connectGeneration = 0
+  // While the post-login connection waits for mqtt_config, subscriptions are
+  // queued here and applied to the new client right after it is created.
+  let waitingForCredentials = false
+  const pendingTopics = new Set<string>()
 
   const emitter = new EventEmitter<Events>()
   const handler = getMqttHandler(emitter)
@@ -141,6 +151,13 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
   })
 
   const api = Api.getMqttNode(s)(Provider(s).withCredentials)
+  const getMqttConfig = () =>
+    Api.makeApiRequest(s).request(
+      Api.getMqttConfig({
+        ...Provider(s).withBaseUrl,
+        ...Provider(s).withCredentials,
+      })
+    )
   const getMqttNode = () =>
     Api.makeApiRequest(s)
       .request<GetMqttNodeResponse>(api)
@@ -187,6 +204,12 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
         retain: true,
         qos: 1,
       },
+    }
+    // Only send credentials when we have them, so an anonymous CONNECT stays
+    // exactly what it was before.
+    if (credentials != null) {
+      opts.username = credentials.username
+      opts.password = credentials.password
     }
 
     const mqtt_: MqttClient = connect(brokerUrl, opts)
@@ -242,6 +265,20 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
     }
   })
 
+  const subscribe = (topic: string) => {
+    if (waitingForCredentials) pendingTopics.add(topic)
+    else mqtt?.subscribe(topic)
+  }
+  const unsubscribe = (topic: string) => {
+    if (waitingForCredentials) pendingTopics.delete(topic)
+    else mqtt?.unsubscribe(topic)
+  }
+  const cancelPendingConnect = () => {
+    connectGeneration += 1
+    waitingForCredentials = false
+    pendingTopics.clear()
+  }
+
   function sendPresence(mqttClient: MqttClient | undefined, userId: string, isOnline: boolean) {
     const status = isOnline ? '1' : '0'
     mqttClient?.publish(`u/${userId}/s`, status, {
@@ -253,14 +290,20 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
     get mqtt() {
       return mqtt
     },
+    get credentials() {
+      return credentials
+    },
     clear() {
       // sendPresence(mqtt, userId, false)
+      cancelPendingConnect()
+      credentials = null
       clearInterval(intervalId)
       Object.keys(mqtt?._resubscribeTopics ?? {}).forEach((it) => mqtt?.unsubscribe(it))
       mqtt?.end()
     },
     async close() {
       shouldConnect = false
+      cancelPendingConnect()
       this.mqtt?.end(true)
     },
     async open() {
@@ -269,6 +312,51 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
     },
     conneck() {
       mqtt = __mqtt_conneck(s.getBrokerUrl())
+    },
+    /**
+     * Open the post-login connection.
+     *
+     * With mqtt auth enabled (default), it first reads broker credentials from
+     * `GET api/v2/sdk/mqtt_config` (3s timeout) and then connects once, so a
+     * broker that requires auth never sees a rejected anonymous CONNECT. When
+     * the request fails, times out, or returns an empty username, it connects
+     * anonymously like before. It never throws.
+     *
+     * With mqtt auth disabled it connects synchronously, exactly like before.
+     */
+    async connectAfterLogin(): Promise<void> {
+      cancelPendingConnect()
+      const generation = connectGeneration
+      if (!s.getMqttAuthEnabled()) {
+        credentials = null
+        mqtt = __mqtt_conneck(s.getBrokerUrl())
+        return
+      }
+
+      waitingForCredentials = true
+      const result = await fetchMqttCredentials(getMqttConfig)
+      // a newer login, clearUser() or closeMqtt() happened while waiting
+      if (generation !== connectGeneration) return
+      waitingForCredentials = false
+
+      if (result.ok) {
+        credentials = result.credentials
+        logger.log(
+          credentials != null
+            ? 'using authenticated broker credentials from mqtt_config'
+            : 'mqtt_config has no credentials, connecting anonymously'
+        )
+      } else {
+        credentials = null
+        const error = result.error as Error | undefined
+        logger.log('mqtt_config unavailable, connecting anonymously', `${error?.message ?? error}`)
+      }
+
+      const topics = Array.from(pendingTopics)
+      pendingTopics.clear()
+      if (s.getCurrentUser() == null) return
+      mqtt = __mqtt_conneck(s.getBrokerUrl())
+      topics.forEach((t) => mqtt?.subscribe(t))
     },
     onMqttConnected(callback: () => void): () => void {
       emitter.on('mqtt::connected', callback)
@@ -358,14 +446,14 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
       const topic = getTopicForCustomEvent(roomId)
       if (subscribedCustomEventTopics.has(roomId)) return
 
-      mqtt?.subscribe(topic)
+      subscribe(topic)
       subscribedCustomEventTopics.set(roomId, callback)
     },
     unsubscribeCustomEvent(roomId: number): void {
       const topic = getTopicForCustomEvent(roomId)
       if (!subscribedCustomEventTopics.has(roomId)) return
 
-      mqtt?.unsubscribe(topic)
+      unsubscribe(topic)
       subscribedCustomEventTopics.delete(roomId)
     },
     sendPresence(userId: string, isOnline: boolean): void {
@@ -376,40 +464,31 @@ export default function getMqttAdapter(s: Storage, opts?: { getClientId?: () => 
       mqtt?.publish(`r/${roomId}/${roomId}/${userId}/t`, payload)
     },
     subscribeUser(userToken: string): Subscription {
-      mqtt //
-        ?.subscribe(`${userToken}/c`)
-        ?.subscribe(`${userToken}/n`)
-        ?.subscribe(`${userToken}/update`)
-      return () => {
-        mqtt //
-          ?.unsubscribe(`${userToken}/c`)
-          ?.unsubscribe(`${userToken}/n`)
-          ?.unsubscribe(`${userToken}/update`)
-      }
+      const topics = [`${userToken}/c`, `${userToken}/n`, `${userToken}/update`]
+      topics.forEach(subscribe)
+      return () => topics.forEach(unsubscribe)
     },
     subscribeUserPresence(userId: string): void {
-      mqtt?.subscribe(`u/${userId}/s`)
+      subscribe(`u/${userId}/s`)
     },
     unsubscribeUserPresence(userId: string): void {
-      mqtt?.unsubscribe(`u/${userId}/s`)
+      unsubscribe(`u/${userId}/s`)
     },
     subscribeRoom(roomId: number): void {
-      mqtt
-        ?.subscribe(`r/${roomId}/${roomId}/+/t`)
-        ?.subscribe(`r/${roomId}/${roomId}/+/d`)
-        ?.subscribe(`r/${roomId}/${roomId}/+/r`)
+      subscribe(`r/${roomId}/${roomId}/+/t`)
+      subscribe(`r/${roomId}/${roomId}/+/d`)
+      subscribe(`r/${roomId}/${roomId}/+/r`)
     },
     unsubscribeRoom(roomId: number): void {
-      mqtt
-        ?.unsubscribe(`r/${roomId}/${roomId}/+/t`)
-        ?.unsubscribe(`r/${roomId}/${roomId}/+/d`)
-        ?.unsubscribe(`r/${roomId}/${roomId}/+/r`)
+      unsubscribe(`r/${roomId}/${roomId}/+/t`)
+      unsubscribe(`r/${roomId}/${roomId}/+/d`)
+      unsubscribe(`r/${roomId}/${roomId}/+/r`)
     },
     subscribeChannel(appId: string, channelUniqueId: string): void {
-      mqtt?.subscribe(`${appId}/${channelUniqueId}/c`)
+      subscribe(`${appId}/${channelUniqueId}/c`)
     },
     unsubscribeChannel(appId: string, channelUniqueId: string): void {
-      mqtt?.unsubscribe(`${appId}/${channelUniqueId}/c`)
+      unsubscribe(`${appId}/${channelUniqueId}/c`)
     },
   }
 }
