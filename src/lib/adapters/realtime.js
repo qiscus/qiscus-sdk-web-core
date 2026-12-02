@@ -287,7 +287,33 @@ export class RealtimeRouter {
   subscribeRoom(roomId) {
     if (this.mode !== 'phoenix') this.mq.subscribeRoom(roomId)
     if (this.core.selected == null && roomId == null) return
-    this.px.subscribeRoom(roomId || this.core.selected.id)
+    const room = roomId || this.core.selected.id
+    // sdk-api signs a room token for participants only: a room the user is
+    // not in (resolved, transferred, a supervisor's view) would only get a 400
+    if (this._knownNonParticipant(room)) {
+      this.logger('room not joined on the gateway: not a participant', room)
+      return
+    }
+    this.px.subscribeRoom(room)
+  }
+
+  /**
+   * True only when the opened room is known not to have the user: sdk-api's
+   * `is_participant` (get_room_by_id) says false, or, without it, the
+   * participant list is known and does not name the user. Unknown (another
+   * room object, no answer, no or an empty list) is false: the gateway join
+   * goes ahead as before.
+   */
+  _knownNonParticipant(roomId) {
+    const room = this.core.selected
+    if (room == null || String(room.id) !== String(roomId)) return false
+    if (room.is_participant === false) return true
+    if (room.is_participant === true) return false
+    const people = room.participants
+    if (!Array.isArray(people) || people.length === 0) return false
+    const me = this.core.user_id
+    if (me == null || me === '') return false
+    return !people.some((p) => p != null && (p.email === me || p.username === me))
   }
 
   unsubscribeRoom(roomId) {
@@ -411,9 +437,35 @@ export class RealtimeRouter {
       if (cfg && cfg.enable_realtime === false) {
         this.logger('config says realtime is off: MQTT stays closed')
       } else if (!this.mq.connected) {
-        this.mq.openConnection()
-        if (this.loggedIn) this.mq.subscribeUserChannel()
-        if (this.core.selected != null) this.mq.subscribeRoom(this.core.selected.id)
+        const open = () => {
+          if (this.mode === 'phoenix' || !this.loggedIn || this.userClosed) return
+          if (this.mq.connected) return
+          this.mq.openConnection()
+          if (this.loggedIn) this.mq.subscribeUserChannel()
+          if (this.core.selected != null) this.mq.subscribeRoom(this.core.selected.id)
+        }
+        // leaving phoenix: mqtt_config is never read on phoenix, so fetch the
+        // broker credentials before the first CONNECT (an auth-required
+        // broker must not see an anonymous one)
+        const core = this.core
+        if (
+          prev === 'phoenix' &&
+          core.enableMqttAuth === true &&
+          typeof core._loadMqttCredentials === 'function' &&
+          this.mq.credentials == null
+        ) {
+          const session = this.session
+          core._loadMqttCredentials(core._loginGeneration).then(
+            (r) => {
+              if (session === this.session && !(r && r.stale)) open()
+            },
+            () => {
+              if (session === this.session) open()
+            }
+          )
+        } else {
+          open()
+        }
       }
     }
 

@@ -110,7 +110,15 @@ function fakeCore(http) {
     user_id: 'agent@example.com',
     userData: { token: 'user-token' },
     debugMQTTMode: false,
-    selected: { id: 42, participants: [{ email: 'cust@example.com', username: 'Cust' }] },
+    // the agent is a participant of the open room (a room they are not in is
+    // not joined on the gateway: see the participant tests)
+    selected: {
+      id: 42,
+      participants: [
+        { email: 'cust@example.com', username: 'Cust' },
+        { email: 'agent@example.com', username: 'Agent' },
+      ],
+    },
     HTTPAdapter: http,
     synced: 0,
     synchronize() {
@@ -929,5 +937,142 @@ describe('phoenix realtime: re-check of the phoenix.2 fixes', () => {
     const before = http.calls.filter((c) => c === 'api/v2/sdk/config').length
     await Promise.all([router.reloadConfig(), router.reloadConfig()])
     expect(http.calls.filter((c) => c === 'api/v2/sdk/config').length - before).to.equal(1)
+  })
+})
+
+describe('phoenix realtime: phoenix.4 (no room token for a room the user is not in)', () => {
+  let router
+  afterEach(() => router && router.px.stop())
+
+  const make = (transport, room) => {
+    const gw = fakeGateway()
+    const http = fakeHttp()
+    const mq = fakeMqtt()
+    const core = fakeCore(http)
+    core.selected = room
+    router = new RealtimeRouter(core, mq, { transport, ...fastOpts(gw), transportChangeJitterMs: 0 })
+    return { gw, mq, core, http }
+  }
+  const roomTokens = (http) => http.calls.filter((c) => c.startsWith('api/v2/sdk/realtime_room_token'))
+  const me = { email: 'agent@example.com', username: 'Agent' }
+  const cust = { email: 'cust@example.com', username: 'Cust' }
+
+  for (const transport of ['both', 'phoenix']) {
+    it(`${transport}: a participant (list) is joined on the gateway`, async () => {
+      const { http } = make(transport, { id: 7, participants: [cust, me] })
+      router.subscribeUserChannel()
+      await until(() => router.px.connected)
+      router.subscribeRoom(7)
+      await until(() => router.px.socket.isJoined('room:7'))
+      expect(roomTokens(http)).to.deep.equal(['api/v2/sdk/realtime_room_token?room_id=7'])
+    })
+
+    it(`${transport}: a room whose list does not name the user asks no room token`, async () => {
+      const { http, mq } = make(transport, { id: 7, participants: [cust, { email: 'other@example.com' }] })
+      router.subscribeUserChannel()
+      await until(() => router.px.connected)
+      router.subscribeRoom(7)
+      await tick(20)
+      expect(roomTokens(http)).to.deep.equal([])
+      // MQTT is unchanged: on both it still subscribes the room topics
+      const mqRooms = mq.calls.filter((c) => c[0] === 'subscribeRoom')
+      expect(mqRooms.length).to.equal(transport === 'both' ? 1 : 0)
+    })
+
+    it(`${transport}: is_participant=false from get_room_by_id wins over the list`, async () => {
+      const { http } = make(transport, { id: 7, is_participant: false, participants: [cust, me] })
+      router.subscribeUserChannel()
+      await until(() => router.px.connected)
+      router.subscribeRoom(7)
+      await tick(20)
+      expect(roomTokens(http)).to.deep.equal([])
+    })
+
+    it(`${transport}: is_participant=true joins even when the list misses the user`, async () => {
+      const { http } = make(transport, { id: 7, is_participant: true, participants: [cust] })
+      router.subscribeUserChannel()
+      await until(() => router.px.connected)
+      router.subscribeRoom(7)
+      await until(() => router.px.socket.isJoined('room:7'))
+      expect(roomTokens(http)).to.have.length(1)
+    })
+
+    it(`${transport}: unknown membership (no list, empty list, another room) joins as before`, async () => {
+      const { http, core } = make(transport, { id: 7 })
+      router.subscribeUserChannel()
+      await until(() => router.px.connected)
+      router.subscribeRoom(7)
+      await until(() => router.px.socket.isJoined('room:7'))
+      core.selected = { id: 8, participants: [] }
+      router.subscribeRoom(8)
+      await until(() => router.px.socket.isJoined('room:8'))
+      core.selected = { id: 1, participants: [cust] } // the open room is another one
+      router.subscribeRoom(9)
+      await until(() => router.px.socket.isJoined('room:9'))
+      expect(roomTokens(http)).to.have.length(3)
+    })
+  }
+
+  it('removed mid-session: re-opening the room after removal asks no new token', async () => {
+    const { http, core } = make('phoenix', { id: 7, is_participant: true, participants: [cust, me] })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeRoom(7)
+    await until(() => router.px.socket.isJoined('room:7'))
+    // resolved: the agent is removed; the UI leaves and re-opens the room
+    router.unsubscribeRoom(7)
+    core.selected = { id: 7, is_participant: false, participants: [cust] }
+    router.subscribeRoom(7)
+    await tick(20)
+    expect(roomTokens(http)).to.have.length(1)
+    expect(router.px.socket.isJoined('room:7')).to.equal(false)
+  })
+})
+
+describe('phoenix realtime: phoenix.4 (leaving phoenix loads broker credentials first)', () => {
+  let router
+  afterEach(() => router && router.px.stop())
+
+  it('phoenix -> both: MQTT opens only after mqtt_config answered', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp({ config: { realtime_transport: 'both', realtime_url: 'wss://gw.example.com', broker_url: 'broker.example.com', enable_realtime: true } })
+    const mq = fakeMqtt()
+    mq.connected = false
+    mq.credentials = null
+    const core = fakeCore(http)
+    core.enableMqttAuth = true
+    core._loginGeneration = 1
+    let answer
+    core._loadMqttCredentials = () => new Promise((r) => (answer = r))
+    router = new RealtimeRouter(core, mq, { transport: 'phoenix', ...fastOpts(gw), transportChangeJitterMs: 0 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    gw.last().push('user:me', 'transport_changed', { payload: JSON.stringify({ transport: 'both' }) })
+    await until(() => router.mode === 'both')
+    await tick(5)
+    expect(mq.calls.map((c) => c[0])).to.not.include('openConnection')
+    answer({ stale: false, changed: true })
+    await tick(5)
+    const names = mq.calls.map((c) => c[0])
+    expect(names).to.include('openConnection')
+    expect(names).to.include('subscribeUserChannel')
+  })
+
+  it('phoenix -> both: a stale answer (logged out / new login) opens nothing', async () => {
+    const gw = fakeGateway()
+    const http = fakeHttp({ config: { realtime_transport: 'both', realtime_url: 'wss://gw.example.com', broker_url: 'broker.example.com', enable_realtime: true } })
+    const mq = fakeMqtt()
+    mq.connected = false
+    mq.credentials = null
+    const core = fakeCore(http)
+    core.enableMqttAuth = true
+    core._loadMqttCredentials = async () => ({ stale: true, changed: false })
+    router = new RealtimeRouter(core, mq, { transport: 'phoenix', ...fastOpts(gw), transportChangeJitterMs: 0 })
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    gw.last().push('user:me', 'transport_changed', { payload: JSON.stringify({ transport: 'both' }) })
+    await until(() => router.mode === 'both')
+    await tick(10)
+    expect(mq.calls.map((c) => c[0])).to.not.include('openConnection')
   })
 })

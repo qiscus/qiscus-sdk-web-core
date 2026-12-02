@@ -6,9 +6,12 @@ export default function CustomEventAdapter (mqttAdapter, userId) {
   const subscribedTopics = {}
 
   const reTopic = /^r\/[\w]+\/[\w]+\/e$/i
-  mqttAdapter.mqtt.on('message', (topic, payload) => {
-    if (reTopic.test(topic)) events.emit(topic, payload)
-  })
+  // an app on phoenix has no MQTT client (custom events are MQTT only)
+  if (mqttAdapter.mqtt != null) {
+    mqttAdapter.mqtt.on('message', (topic, payload) => {
+      if (reTopic.test(topic)) events.emit(topic, payload)
+    })
+  }
 
   const getTopic = (roomId) => `r/${roomId}/${roomId}/e`
 

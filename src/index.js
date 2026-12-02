@@ -11,7 +11,7 @@ import AuthAdapter from './lib/adapters/auth'
 import UserAdapter from './lib/adapters/user'
 import RoomAdapter from './lib/adapters/room'
 import MqttAdapter from './lib/adapters/mqtt'
-import { createRealtimeAdapter } from './lib/adapters/realtime'
+import { createRealtimeAdapter, wantsGateway } from './lib/adapters/realtime'
 import CustomEventAdapter from './lib/adapters/custom-event'
 import SyncAdapter from './lib/adapters/sync'
 import {
@@ -366,20 +366,7 @@ class QiscusSDK {
 
     this._getMqttClientId = () => `${this.AppId}_${this.user_id}_${Date.now()}`
 
-    const mqttAdapter = new MqttAdapter(this.mqttURL, this, this.isLogin, {
-      brokerLbUrl: this.brokerLbUrl,
-      enableLb: this.enableLb,
-      shouldConnect: this.enableRealtime,
-      getClientId: this._getMqttClientId,
-    })
-    // an app on `mqtt` gets the MqttAdapter itself, exactly as before
-    this.realtimeAdapter =
-      this.enableRealtimeGateway === true
-        ? createRealtimeAdapter(this, mqttAdapter, {
-            transport: this.realtimeTransport,
-            url: this.realtimeURL,
-          })
-        : mqttAdapter
+    this.realtimeAdapter = this._createRealtimeAdapter()
     this.realtimeAdapter.on('connected', () => {
       if (this.isLogin || !this.realtimeAdapter.connected) {
         this.last_received_comment_id = this.userData.last_comment_id
@@ -1099,6 +1086,33 @@ class QiscusSDK {
   }
 
   /**
+   * The realtime adapter for the transport /sdk/config named. An app on
+   * `mqtt` gets the MqttAdapter itself, exactly as before; `both` / `phoenix`
+   * get the router. An app on phoenix gets no MQTT client behind the router
+   * (it would open a websocket to the disabled broker host); one is built
+   * only if the app moves back to both.
+   */
+  _createRealtimeAdapter() {
+    const phoenixOnly =
+      this.enableRealtimeGateway === true &&
+      this.realtimeTransport === 'phoenix' &&
+      wantsGateway(this.realtimeTransport, this.realtimeURL)
+    const mqttAdapter = new MqttAdapter(this.mqttURL, this, this.isLogin, {
+      brokerLbUrl: this.brokerLbUrl,
+      enableLb: this.enableLb,
+      shouldConnect: this.enableRealtime,
+      getClientId: this._getMqttClientId,
+      deferClient: phoenixOnly,
+    })
+    return this.enableRealtimeGateway === true
+      ? createRealtimeAdapter(this, mqttAdapter, {
+          transport: this.realtimeTransport,
+          url: this.realtimeURL,
+        })
+      : mqttAdapter
+  }
+
+  /**
    * Fetch broker credentials from `api/v2/sdk/mqtt_config` and store them on
    * the realtime adapter. Never throws and never blocks login.
    *
@@ -1111,6 +1125,11 @@ class QiscusSDK {
    */
   async _loadMqttCredentials(loginGeneration) {
     if (this.enableMqttAuth !== true) return { stale: false, changed: false }
+    // on phoenix there is no broker to log in to (sdk-api answers 404); the
+    // router loads them when the app moves back to both
+    if (this.realtimeAdapter != null && this.realtimeAdapter.mode === 'phoenix') {
+      return { stale: false, changed: false }
+    }
     const http = this.HTTPAdapter
     const result = await fetchMqttCredentials(() => http.get(MQTT_CONFIG_PATH))
     const realtime = this.realtimeAdapter
@@ -1381,6 +1400,11 @@ class QiscusSDK {
           comments,
           name: roomData.room_name,
         })
+        // sdk-api's own membership answer (the room_peoples row, the same
+        // check the gateway room token uses)
+        if (typeof resp.results.is_participant === 'boolean') {
+          room.is_participant = resp.results.is_participant
+        }
 
         self.updateLastReceivedComment(room.last_comment_id)
         self.setActiveRoom(room)

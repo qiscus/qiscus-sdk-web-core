@@ -33,7 +33,14 @@ export default class MqttAdapter {
     url,
     core,
     login,
-    { shouldConnect = true, brokerLbUrl, enableLb, getClientId, reconnectBackoff }
+    {
+      shouldConnect = true,
+      brokerLbUrl,
+      enableLb,
+      getClientId,
+      deferClient = false,
+      reconnectBackoff,
+    }
   ) {
     this.emitter = mitt()
     this.core = core
@@ -68,14 +75,22 @@ export default class MqttAdapter {
       [when()]: (topic) => this.logger('topic not handled', topic),
     })
 
-    let mqtt = this.__mqtt_conneck(url)
-    this.mqtt = mqtt
+    // deferClient (an app on phoenix): no MQTT client at all until
+    // connect()/openConnection(). Building one would open a websocket to the
+    // disabled broker host the config names and the browser logs it as a
+    // failed connection. Subscriptions made meanwhile wait in the buffers and
+    // go out on the first client.
+    this._drainBuffersOnConnect = deferClient === true
+    if (deferClient !== true) {
+      let mqtt = this.__mqtt_conneck(url)
+      this.mqtt = mqtt
 
-    // if appConfig set realtimeEnabled to false,
-    // we intentionally end mqtt connection here.
-    // TODO: Make a better way to not connect
-    //       to broker, but still having mqtt client initiated.
-    if (!shouldConnect) mqtt.end(true)
+      // if appConfig set realtimeEnabled to false,
+      // we intentionally end mqtt connection here.
+      // TODO: Make a better way to not connect
+      //       to broker, but still having mqtt client initiated.
+      if (!shouldConnect) mqtt.end(true)
+    }
 
     this.willConnectToRealtime = false
 
@@ -183,8 +198,33 @@ export default class MqttAdapter {
     this.logger(`resubscribe to old topics ${topics}`)
     topics.forEach((topic) => mqtt.subscribe(topic))
 
+    if (this._drainBuffersOnConnect) {
+      this._drainBuffersOnConnect = false
+      this._drainBuffersTo(mqtt)
+    }
+
     return mqtt
   }
+
+  // the first client of a deferred adapter takes what was buffered while
+  // there was none, in the order the buffers keep
+  _drainBuffersTo(mqtt) {
+    while (this.subscribtionBuffer.length > 0) {
+      const subs = this.subscribtionBuffer.shift()
+      if (subs != null) mqtt.subscribe(...subs)
+    }
+    while (this.unsubscribtionBuffer.length > 0) {
+      const subs = this.unsubscribtionBuffer.shift()
+      if (subs != null) mqtt.unsubscribe(...subs)
+    }
+    while (this.publishBuffer.length > 0) {
+      const data = this.publishBuffer.shift()
+      if (data != null) {
+        mqtt.publish(data.topic, data.payload.toString(), data.options)
+      }
+    }
+  }
+
   /**
    * Whether a closed connection should be replaced by one to a node the load
    * balancer hands out.
@@ -295,6 +335,7 @@ export default class MqttAdapter {
    */
   async closeConnection() {
     this.shouldConnect = false
+    if (this.mqtt == null) return
     this.mqtt.end(true, (err) => {
       if (err) {
         this.logger('error when close connection', err.message)
