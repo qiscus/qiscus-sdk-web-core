@@ -92,8 +92,21 @@ export function synchronizeFactory(
         .create(new IntervalProducer(s.getAccSyncInterval, getInterval))
         .map((_) => getId())
         .filter((_) => getEnableSync())
-        .map((id) => xs.fromPromise(synchronize(id)))
+        // A rejected request must NOT reach the stream: an error notification
+        // TERMINATES an xstream stream, so one failed poll (401, offline, 5xx…)
+        // would kill the sync loop permanently — no further polling, ever.
+        // Swallow per-tick failures and skip that tick, which is what v2's own
+        // loop did with `.catch(noop)`.
+        .map((id) =>
+          xs.fromPromise(
+            synchronize(id).catch((err) => {
+              logger(`synchronize failed, skipping this tick: ${err?.message ?? err}`)
+              return null
+            })
+          )
+        )
         .flatten()
+        .filter((v): v is Exclude<typeof v, null> => v != null)
         .compose(tap((_) => emitter.emit('synchronized')))
         .compose(tap((v) => logger(`synchronize returned id: ${v.lastMessageId}`)))
         .map((v) => xs.fromPromise(processResult(Promise.resolve(v))))

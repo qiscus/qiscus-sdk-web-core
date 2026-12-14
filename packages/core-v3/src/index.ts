@@ -28,6 +28,11 @@ export type { UploadResponse, UploadProgress, UploadAdapter } from './adapters/u
 // delegate its connection + topic + buffering logic to it instead of owning
 // a parallel implementation.
 export { default as getMqttAdapter } from './adapters/mqtt'
+export { getPhoenixAdapter, buildSocketUrl } from './adapters/phoenix'
+export type { PhoenixAdapter, PhoenixAdapterOpts } from './adapters/phoenix'
+export { PhoenixSocket } from './adapters/phoenix-socket'
+export { getUnifiedRealtimeAdapter, wantsGateway } from './adapters/realtime-transport'
+export type { UnifiedRealtimeAdapter, UnifiedRealtimeOpts } from './adapters/realtime-transport'
 export type { MqttAdapter } from './adapters/mqtt'
 // Sync-loop unification (docs/v2-full-shell-plan.md "Sync poll loop"): re-export
 // core-v3's HTTP-poll sync adapter so v2's `SyncAdapter` facade

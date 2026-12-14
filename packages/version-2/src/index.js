@@ -57,6 +57,9 @@ class QiscusSDK {
     this.enableEventReport = false
     this.enableRealtime = true
     this.enableRealtimeCheck = true
+    this.realtimeTransport = 'mqtt'
+    this.realtimeUrl = null
+    this.enableRealtimeGateway = true
     this.enableSync = true
     this.enableSyncEvent = false
     this.expiredTokenAdapter = null;
@@ -98,6 +101,20 @@ class QiscusSDK {
 
     // to prevent double receive newmessages callback
     this.lastReceiveMessages = []
+
+    // Which comments have already been HANDED TO THE CONSUMER — by any channel:
+    // the `newmessages` emit (-> `options.newMessagesCallback`) or the return
+    // value of `loadComments()`/`getRoomById()`/`chatTarget()`, plus the pending
+    // comment the consumer gets back when it sends one.
+    //
+    // This, not `this.selected.comments`, is what gates the `newmessages` emit.
+    // They are different questions: the room array is ALSO filled by those
+    // return-value paths and by the handlers themselves, so gating on it muted
+    // `newMessagesCallback` for messages the callback had never seen — and
+    // modern integrations use only that callback (the room array is the legacy
+    // Vue UI's channel). See `_markCommentReported` / `_wasCommentReported`.
+    this._reportedComments = new Set()
+    this._reportedCommentsOrder = []
 
     this._hookAdapter = hookAdapterFactory()
     this._uploadURL = null
@@ -331,6 +348,15 @@ class QiscusSDK {
           this.enableSync = setterHelper(null, cfg.enable_sync, this.enableSync)
           this.enableSyncEvent = setterHelper(null, cfg.enable_sync_event, this.enableSyncEvent)
           this._autoRefreshToken = setterHelper(null, cfg.auto_refresh_token, false)
+          if (['mqtt', 'both', 'phoenix'].includes(cfg.realtime_transport)) {
+            this.realtimeTransport = cfg.realtime_transport
+          }
+          this.realtimeUrl = cfg.realtime_url || null
+          this.enableRealtimeGateway = setterHelper(
+            config.enableRealtimeGateway,
+            cfg.enable_realtime_gateway,
+            true
+          ) !== false
         }
       } catch (err) {
         this.logger('got error when trying to get app config', err)
@@ -338,6 +364,10 @@ class QiscusSDK {
       }
     } else {
       this.isConfigLoaded = true
+    }
+
+    if (config.enableRealtimeGateway != null) {
+      this.enableRealtimeGateway = config.enableRealtimeGateway !== false
     }
 
     // set Event Listeners
@@ -375,6 +405,17 @@ class QiscusSDK {
         Hooks.MESSAGE_BEFORE_RECEIVED,
         message
       )
+      // The server publishes the MQTT echo before it answers the POST, so the
+      // echo of our own message can arrive while the optimistic pending comment
+      // is already on screen — and `synchronize()` may have delivered it first
+      // too. Skip anything the consumer already knows about. (Same intent as
+      // upstream v2-legacy's 2.16.6 dedup, but keyed on what we reported rather
+      // than on `selected.comments`.)
+      if (this._wasCommentReported(message)) {
+        this.logging('duplicate message from realtime, skipped', message)
+        return
+      }
+      this._markCommentReported(message)
       this.events.emit('newmessages', [message])
     })
     this.realtimeAdapter.on('presence', (data) =>
@@ -414,8 +455,18 @@ class QiscusSDK {
     this.syncAdapter = SyncAdapter(() => this.deps, {
       getToken: () => this.userData.token,
       syncInterval: () => this.syncInterval,
-      getShouldSync: () => this._forceEnableSync
-        && (this.isLogin && !this.realtimeAdapter.connected),
+      // NOTE: intentionally does NOT include `!realtimeAdapter.connected`.
+      //
+      // v2 (and upstream v2-legacy) gated sync off entirely while MQTT was
+      // connected — which made the `syncOnConnect` (30s) branch of the interval
+      // logic dead code: the interval said "poll slower while connected" but the
+      // gate never let it run. Worse, it left no safety net when the broker is
+      // connected yet no realtime events actually arrive.
+      //
+      // Sync now always runs while logged in, and core-v3's sync adapter picks
+      // the interval: `syncInterval` (5s) while MQTT is down,
+      // `syncOnConnect` (30s) while it is up.
+      getShouldSync: () => this._forceEnableSync && this.isLogin,
       syncOnConnect: () => this.syncOnConnect,
       lastCommentId: () => this.last_received_comment_id,
       statusLogin: () => this.isLogin,
@@ -428,6 +479,11 @@ class QiscusSDK {
         Hooks.MESSAGE_BEFORE_RECEIVED,
         message
       )
+
+      // Two independent decisions, deliberately kept apart:
+      //
+      //  (1) does this comment belong in the active room's array? — guard on the
+      //      array itself, so the legacy Vue UI never sees a duplicate entry.
       if (this.selected != null) {
         const index = this.selected.comments.findIndex(
           (it) =>
@@ -439,11 +495,17 @@ class QiscusSDK {
             this.selected.comments.push(_message)
             this.sortComments()
           }
-          this.events.emit('newmessages', [message])
         }
-      } else {
-        this.events.emit('newmessages', [message])
       }
+
+      //  (2) should we TELL the consumer? — guard on what we have already told
+      //      it (see `_reportedComments`). This used to be gated on the room
+      //      array too, which silently muted `newMessagesCallback` for comments
+      //      that had reached the array through a return value rather than
+      //      through the callback.
+      if (this._wasCommentReported(message)) return
+      this._markCommentReported(message)
+      this.events.emit('newmessages', [message])
     })
     this.syncAdapter.on('message.delivered', (message) => {
       this._setDelivered(
@@ -874,6 +936,44 @@ class QiscusSDK {
     this.loadComments(this.selected.id)
   }
 
+  /**
+   * Keys a comment can be recognised by. Both are needed: a message first
+   * appears as a pending comment (only `unique_temp_id`), then comes back from
+   * the server with a real `id`. Falsy values are skipped so two different
+   * pending comments can't match each other on a null id.
+   */
+  _commentKeys(comment) {
+    if (comment == null) return []
+    const keys = []
+    if (comment.id != null && comment.id !== 0) keys.push(`id:${comment.id}`)
+    const uniqueId = comment.unique_temp_id ?? comment.unique_id
+    if (uniqueId != null && uniqueId !== '') keys.push(`uid:${uniqueId}`)
+    return keys
+  }
+
+  _wasCommentReported(comment) {
+    return this._commentKeys(comment).some((key) =>
+      this._reportedComments.has(key)
+    )
+  }
+
+  _markCommentReported(comment) {
+    for (const key of this._commentKeys(comment)) {
+      if (this._reportedComments.has(key)) continue
+      this._reportedComments.add(key)
+      this._reportedCommentsOrder.push(key)
+    }
+    // Bounded so a long-lived session can't grow this forever.
+    while (this._reportedCommentsOrder.length > 1000) {
+      this._reportedComments.delete(this._reportedCommentsOrder.shift())
+    }
+  }
+
+  _markCommentsReported(comments) {
+    if (!Array.isArray(comments)) return
+    comments.forEach((comment) => this._markCommentReported(comment))
+  }
+
   _callNewMessagesCallback(comments) {
     if (this.options.newMessagesCallback) {
       this.options.newMessagesCallback(comments)
@@ -1135,6 +1235,8 @@ class QiscusSDK {
         room.comments = await Promise.all(
           room.comments.map((comment) => mapIntercept(comment))
         )
+        // Returned to the caller on `room.comments`, so the consumer has them.
+        this._markCommentsReported(room.comments)
 
         this.setActiveRoom(room)
         // id of last comment on this room
@@ -1221,6 +1323,8 @@ class QiscusSDK {
           comments,
           name: roomData.room_name,
         })
+        // Returned to the caller on `room.comments`, so the consumer has them.
+        self._markCommentsReported(room.comments)
 
         self.updateLastReceivedComment(room.last_comment_id)
         self.setActiveRoom(room)
@@ -1368,6 +1472,10 @@ class QiscusSDK {
           this.selected.receiveComments(comments.reverse())
           this.sortComments()
         }
+        // Handed to the caller as the return value, so the consumer HAS these —
+        // don't report them again through `newMessagesCallback` when sync or
+        // realtime re-delivers them.
+        this._markCommentsReported(comments)
         return comments
       })
   }
@@ -1816,6 +1924,9 @@ class QiscusSDK {
     uniqueId = 'bq' + Date.now()
     if (comment.unique_id) uniqueId = comment.unique_id
     commentToBeSubmitted.attachUniqueId(uniqueId)
+    // The consumer gets this pending comment back (sendComment's promise /
+    // `commentSentCallback`), so the MQTT echo of it must not be reported again.
+    this._markCommentReported(commentToBeSubmitted)
     commentToBeSubmitted.markAsPending()
     commentToBeSubmitted.isDelivered = false
     commentToBeSubmitted.isSent = false

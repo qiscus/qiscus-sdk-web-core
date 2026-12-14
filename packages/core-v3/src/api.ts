@@ -424,7 +424,9 @@ export const postComment: ApiRequest<
 export const getComment: ApiRequest<
   {
     roomId: IQChatRoom['id']
-    lastMessageId: IQMessage['id']
+    // Optional: when omitted the `last_comment_id` query param is dropped
+    // entirely (axios skips undefined params) rather than sent as 0.
+    lastMessageId?: IQMessage['id']
     after?: boolean
     limit?: number
     timestamp?: string
@@ -568,6 +570,19 @@ export const synchronizeEvent: ApiRequest<
 
 export const appConfig: ApiRequest<withHeaders> = compose(useGetUrl('/config'), useHeaders())
 
+export const realtimeToken: ApiRequest<withCredentials> = compose(
+  useGetUrl('/realtime_token'),
+  useCredentials()
+)
+
+export const realtimeRoomToken: ApiRequest<
+  { roomId: string } & withCredentials
+> = compose(
+  useGetUrl('/realtime_room_token'),
+  useCredentials(),
+  useParams((o) => ({ room_id: o.roomId }))
+)
+
 export const searchMessagesV2: ApiRequest<
   {
     query: string
@@ -650,5 +665,13 @@ export const updateMessage: ApiRequest<
   })
 )
 
-export const getMqttNode = (s: Storage): ApiRequest<withCredentials> =>
-  compose(useGetUrl(s.getBrokerLbUrl()), useCredentials())
+// Deliberately sends NO `qiscus-sdk-*` headers.
+//
+// The broker-LB endpoint is unauthenticated node discovery, and v2 called it as a
+// bare `superagent.get(brokerLbUrl)` for years. Attaching credentials turns it
+// into a CORS-preflighted request, and realtime-lb.qiscus.com's
+// `access-control-allow-headers` does NOT list the `qiscus-sdk-*` headers — so a
+// browser blocks it and axios rejects with `Error: Network Error`, breaking LB
+// failover (the client can no longer find a new broker node after a drop).
+// Verified against the live endpoint on 2026-08-03 — keep this request bare.
+export const getMqttNode = (s: Storage): ApiRequest<{}> => compose(useGetUrl(s.getBrokerLbUrl()))

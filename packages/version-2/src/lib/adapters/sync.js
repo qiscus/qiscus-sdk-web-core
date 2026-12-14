@@ -1,5 +1,5 @@
 import mitt from 'mitt'
-import { getSyncAdapter as CoreGetSyncAdapter, storageFactory } from '@qiscus/core-v3'
+import { getSyncAdapter as CoreGetSyncAdapter } from '@qiscus/core-v3'
 
 /**
  * Sync-loop unification (docs/v2-full-shell-plan.md "Sync poll loop"): v2's
@@ -38,11 +38,9 @@ export default function SyncAdapter(
 ) {
   const emitter = mitt()
 
-  // v2-local guard vars, INDEPENDENT of core-v3's own storage cursor: core-v3
-  // advances its storage cursor on its DECODED emit, which fires BEFORE the
-  // raw firehose used below — so the storage cursor can't be reused as v2's
-  // "already emitted?" guard. Keep dedicated guard vars instead.
-  let emittedMsgId = -1
+  // Event-side cursors. (The MESSAGE side needs none — it guards against the
+  // shell's live `last_received_comment_id`; see `onRawMessages` below.)
+  //
   // `emittedEventId` backs the storage facade's getLastEventId/setLastEventId
   // (core-v3's OWN cursor, which it reads to compute the next poll's id and
   // writes via its DECODED 'last-event-id.new' handler — BEFORE the raw
@@ -54,19 +52,22 @@ export default function SyncAdapter(
   let emittedEventId = 0
   let lastEmittedEventId = 0
 
-  const storage = storageFactory()
+  // Delegate to the SAME storage core-v3's adapters already use
+  // (`deps.storage`), overriding only the sync-specific getters below.
+  //
+  // This must NOT be a fresh `storageFactory()`: that one carries no appId,
+  // baseUrl or token, so `Provider.withCredentials` produced a request with an
+  // empty `qiscus-sdk-app-id` and the backend answered 401. Prototype
+  // delegation also keeps it live — `index.js`'s `deps` getter re-syncs token
+  // and currentUser on the underlying object on every access.
+  const storage = Object.create(getDeps().storage)
 
-  // Auth gate: v2's login status. The id value itself is irrelevant to
-  // core-v3's sync adapter (only null vs non-null matters for `shouldSync`).
-  storage.getCurrentUser = () => (statusLogin() ? { id: 'v2' } : null)
+  // Deliberately NOT overriding `getCurrentUser`: the real one is both the auth
+  // gate core-v3's `shouldSync` needs AND the source of the
+  // `qiscus-sdk-user-id` header. A stand-in value would break the header.
 
-  // `getShouldSync` already ANDs in `_forceEnableSync && isLogin &&
-  // !realtimeAdapter.connected` — mapping its negation onto
-  // `getForceDisableSync` reproduces v2's exact "should we sync at all"
-  // decision as the SINGLE source of the gate. Do NOT also pass
-  // `syncOnlyWhenDisconnected` to `getSyncAdapter` below — that would
-  // double-apply the mqtt-disconnected condition already folded into
-  // `getShouldSync`.
+  // `getShouldSync` is v2's own "should we sync at all" decision
+  // (`_forceEnableSync && isLogin`), mapped onto core-v3's inverse flag.
   storage.getForceDisableSync = () => getShouldSync() !== true
   storage.getIsSyncEnabled = () => enableSync()
   storage.getIsSyncEventEnabled = () => enableSyncEvent()
@@ -95,13 +96,27 @@ export default function SyncAdapter(
   })
 
   core.onRawMessages(({ lastMessageId, comments }) => {
-    if (lastMessageId > emittedMsgId) {
+    // Compare against the LIVE cursor (`lastCommentId()` ->
+    // `index.js`'s `last_received_comment_id`), which is what upstream v2 did
+    // (`if (messageId > getId())`). Two reasons this must not be a local
+    // "last emitted" variable:
+    //
+    //   1. `index.js`'s `last-message-id.new` handler assigns the cursor
+    //      UNCONDITIONALLY (no `<` guard, unlike `updateLastReceivedComment`),
+    //      so emitting a smaller id — notably the 0 that core-v3 substitutes
+    //      when `results.meta.last_received_comment_id` is absent — RESETS the
+    //      cursor to 0. The next poll then asks from 0 again, which is why
+    //      `last_received_comment_id` appeared to alternate between 0 and a
+    //      real id.
+    //   2. Core does not advance the cursor itself here: our storage facade's
+    //      `setLastMessageId` is a no-op because the shell owns that field, so
+    //      the live getter is the only truth.
+    if (lastMessageId > lastCommentId()) {
       comments
         .slice()
         .sort((a, b) => a.id - b.id)
         .forEach((c) => emitter.emit('message.new', c))
       emitter.emit('last-message-id.new', lastMessageId)
-      emittedMsgId = lastMessageId
     }
   })
 
@@ -126,11 +141,14 @@ export default function SyncAdapter(
       return emitter.off
     },
     get interval() {
-      if (statusLogin()) {
-        if (getShouldSync()) return syncInterval()
-        return syncOnConnect()
-      }
-      return 0
+      if (!statusLogin()) return 0
+      // Mirrors the rule core-v3's sync adapter actually polls on
+      // (`getInterval()` in adapters/sync.ts): slower while realtime is up,
+      // faster while it is down. v2's original formula keyed off
+      // `getShouldSync()`, which used to double as "is mqtt disconnected" — now
+      // that the gate no longer carries that condition (see index.js), keying
+      // off it here would always report the 5s value and misreport reality.
+      return isMqttConnected() ? syncOnConnect() : syncInterval()
     },
     get enabled() {
       return enableSync()

@@ -13,7 +13,6 @@ import { getLogger } from './logger'
 import { Storage } from '../storage'
 import { tryCatch, wrapP } from '../utils/try-catch'
 import * as Api from '../api'
-import { Provider } from '../provider'
 
 /**
  * v3's per-shell adapter: maps a shared `CanonicalEvent` (from
@@ -22,7 +21,7 @@ import { Provider } from '../provider'
  * live once in the shared parser. This is the v3 half of the single-source
  * realtime seam; its byte-parity is gated by the 74 core-v3 tests.
  */
-function adaptCanonicalToV3(event: CanonicalEvent, emitter: EventEmitter<Events>): void {
+export function adaptCanonicalToV3(event: CanonicalEvent, emitter: EventEmitter<Events>): void {
   switch (event.kind) {
     case 'message':
     case 'channel-message': {
@@ -125,7 +124,10 @@ export default function getMqttAdapter(
   const getTopicForCustomEvent = (roomId: number) => `r/${roomId}/${roomId}/e`
   const logger = getLogger(s)
 
-  const api = Api.getMqttNode(s)(Provider(s).withCredentials)
+  // No credentials on purpose: the LB endpoint is unauthenticated, and sending
+  // `qiscus-sdk-*` headers here trips a CORS preflight that browsers block —
+  // see the note on `Api.getMqttNode`.
+  const api = Api.getMqttNode(s)({})
   const getMqttNode = () =>
     Api.makeApiRequest(s)
       .request<GetMqttNodeResponse>(api)

@@ -369,6 +369,8 @@ export declare module AppConfigResponse {
     extras: string
     enable_sync: boolean | undefined
     enable_sync_event: boolean | undefined
+    realtime_transport?: string
+    realtime_url?: string | null
   }
 
   export interface RootObject {

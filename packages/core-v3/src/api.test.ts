@@ -183,3 +183,27 @@ test('getTotalUnreadCount', () => {
   expect(r.params).toBeUndefined()
   expect(r.body).toBeUndefined()
 })
+
+// Regression guard (2026-08-03): the broker-LB request must stay BARE.
+//
+// It used to be built with `useCredentials()`, which added the `qiscus-sdk-*`
+// headers. Those headers turn the request into a CORS-preflighted one, and
+// realtime-lb.qiscus.com does not list them in `access-control-allow-headers`,
+// so browsers block it and axios rejects with `Error: Network Error` — silently
+// breaking LB failover after a broker drop. v2 always called this endpoint as a
+// bare GET; keep it that way.
+test('getMqttNode sends no qiscus-sdk-* headers (CORS preflight regression)', () => {
+  const storage = {
+    getBrokerLbUrl: () => 'https://realtime-lb.qiscus.com',
+  } as any
+
+  const api = t.getMqttNode(storage)({} as any)
+
+  expect(api.method).toBe('get')
+  // `useGetUrl(x)` puts x in `url`; `baseUrl` would only come from the
+  // (deliberately unused) withBaseUrl provider.
+  expect(api.url).toBe('https://realtime-lb.qiscus.com')
+  // No auth/app headers at all — anything here re-introduces the preflight.
+  const headers = (api.headers ?? {}) as Record<string, string>
+  expect(Object.keys(headers).filter((h) => h.toLowerCase().startsWith('qiscus-sdk-'))).toEqual([])
+})

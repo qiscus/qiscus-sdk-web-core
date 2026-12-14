@@ -142,8 +142,19 @@ export function synchronizeEventFactory(
         .create(new IntervalProducer(s.getAccSyncInterval, getInterval))
         .map((_) => getId())
         .filter((_) => getEnableSync())
-        .map((id) => xs.from(synchronize(id)))
+        // Same reason as in sync-factory.ts: an error notification terminates an
+        // xstream stream, so letting one rejected request through would kill the
+        // sync-event loop for good. Skip the failed tick instead.
+        .map((id) =>
+          xs.from(
+            synchronize(id).catch((err) => {
+              logger(`synchronize event failed, skipping this tick: ${err?.message ?? err}`)
+              return null
+            })
+          )
+        )
         .flatten()
+        .filter((v): v is Exclude<typeof v, null> => v != null)
         .compose(tap((v) => logger(`synchronize event returned id: ${v.lastId}`)))
         .map((v) => xs.from(processResult(Promise.resolve(v))))
         .flatten()
