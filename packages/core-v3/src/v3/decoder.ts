@@ -200,6 +200,8 @@ interface IAppConfigJson {
   extras: string | Record<string, any>
   enable_sync: boolean | undefined
   enable_sync_event: boolean | undefined
+  realtime_transport?: string
+  realtime_url?: string | null
 }
 export const appConfig = <T extends IAppConfigJson>(json: T): IAppConfig => ({
   baseUrl: json.base_url,
@@ -213,4 +215,6 @@ export const appConfig = <T extends IAppConfigJson>(json: T): IAppConfig => ({
   syncOnConnect: json.sync_on_connect,
   isSyncEnabled: json.enable_sync,
   isSyncEventEnabled: json.enable_sync_event,
+  realtimeTransport: json.realtime_transport,
+  realtimeUrl: json.realtime_url ?? null,
 })

@@ -111,6 +111,8 @@ export function setupWithCustomServer(
       )
       deps.storage.setIsSyncEnabled(setterHelper(true, appConfig.isSyncEnabled, true))
       deps.storage.setIsSyncEventEnabled(setterHelper(false, appConfig.isSyncEventEnabled, false))
+      if (appConfig.realtimeTransport != null) deps.storage.setRealtimeTransport?.(appConfig.realtimeTransport)
+      if (appConfig.realtimeUrl != null) deps.storage.setRealtimeUrl?.(appConfig.realtimeUrl)
     })
     .compose(toCallbackOrPromise<void>(callback))
 }

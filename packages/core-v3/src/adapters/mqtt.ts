@@ -21,7 +21,7 @@ import * as Api from '../api'
  * live once in the shared parser. This is the v3 half of the single-source
  * realtime seam; its byte-parity is gated by the 74 core-v3 tests.
  */
-function adaptCanonicalToV3(event: CanonicalEvent, emitter: EventEmitter<Events>): void {
+export function adaptCanonicalToV3(event: CanonicalEvent, emitter: EventEmitter<Events>): void {
   switch (event.kind) {
     case 'message':
     case 'channel-message': {

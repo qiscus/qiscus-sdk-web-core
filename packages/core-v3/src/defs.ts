@@ -345,4 +345,6 @@ export interface IAppConfig {
   syncOnConnect: number
   isSyncEnabled: boolean | undefined
   isSyncEventEnabled: boolean | undefined
+  realtimeTransport?: string
+  realtimeUrl?: string | null
 }

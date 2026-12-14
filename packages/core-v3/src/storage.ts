@@ -107,6 +107,12 @@ export const storageFactory = () => {
     getIsSyncEnabled: makeGetter<boolean>('is-sync-enabled', true),
     setIsSyncEnabled: makeSetter<boolean>('is-sync-enabled'),
     getIsSyncEventEnabled: makeGetter<boolean>('is-sync-event-enabled', false),
+    getRealtimeTransport: makeGetter<string>('realtime-transport', 'mqtt'),
+    setRealtimeTransport: makeSetter<string>('realtime-transport'),
+    getRealtimeUrl: makeGetter<string | null>('realtime-url', null),
+    setRealtimeUrl: makeSetter<string | null>('realtime-url'),
+    getRealtimeGatewayEnabled: makeGetter<boolean>('realtime-gateway-enabled', true),
+    setRealtimeGatewayEnabled: makeSetter<boolean>('realtime-gateway-enabled'),
     setIsSyncEventEnabled: makeSetter<boolean>('is-sync-event-enabled'),
   }
 }

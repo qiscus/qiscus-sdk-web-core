@@ -1,4 +1,4 @@
-import { getMqttAdapter, storageFactory, parseRealtimeEvent } from '@qiscus/core-v3'
+import { getUnifiedRealtimeAdapter, storageFactory, parseRealtimeEvent } from '@qiscus/core-v3'
 import { adaptCanonicalToV2 } from '../../compat/realtime-bridge'
 import mitt from 'mitt'
 
@@ -44,6 +44,8 @@ export default class MqttAdapter {
       // real socket. Defaults to `undefined`, in which case core-v3's
       // `getMqttAdapter` falls back to the real `mqtt` lib.
       connect,
+      WebSocket,
+      allowInsecure,
     }
   ) {
     this.emitter = mitt()
@@ -73,12 +75,23 @@ export default class MqttAdapter {
     }
     storage.getBrokerLbUrl = () => core.brokerLbUrl
     storage.getBrokerLbEnabled = () => core.enableLb === true
+    storage.getRealtimeTransport = () => core.realtimeTransport || 'mqtt'
+    storage.getRealtimeUrl = () => core.realtimeUrl || null
+    storage.getRealtimeGatewayEnabled = () => core.enableRealtimeGateway !== false
 
     // enableHeartbeat MUST be false: v2's shell owns its own 3.5s heartbeat
     // (index.js, the `presensePublisherId` interval set right after login) —
     // a core-owned heartbeat too would double-publish presence and break
     // `publishOnlinePresence(false)` on logout.
-    this._core = getMqttAdapter(storage, { enableHeartbeat: false, getClientId, connect })
+    this._core = getUnifiedRealtimeAdapter(storage, { enableHeartbeat: false, getClientId, connect, WebSocket, allowInsecure })
+    this._core.onResync?.((jitterMs) =>
+      setTimeout(() => {
+        try {
+          this.core.synchronize?.()
+          this.core.synchronizeEvent?.()
+        } catch (_) {}
+      }, jitterMs)
+    )
 
     // Bridge core's connection events onto v2's mitt surface so `index.js`'s
     // `.on('connected'|'reconnect'|'close'|'error', …)` keep working.
@@ -153,7 +166,7 @@ export default class MqttAdapter {
   }
 
   get connected() {
-    return this._core.mqtt?.connected === true
+    return this._core.connected ?? (this._core.mqtt?.connected === true)
   }
 
   subscribe(topic) {
@@ -264,7 +277,7 @@ export default class MqttAdapter {
     if (this.core.selected == null) return
     const roomId = this.core.selected.id
     const userId = this.core.user_id
-    this._core.publish(`r/${roomId}/${roomId}/${userId}/t`, String(status))
+    this._core.sendTyping(roomId, userId, Number(status) === 1)
   }
 
   // #endregion

@@ -5,7 +5,7 @@ import * as model from '../v3/model'
 import { Storage } from '../storage'
 import { subscribeOnNext } from '../utils/stream'
 import { getLogger } from './logger'
-import getMqttAdapter from './mqtt'
+import { getUnifiedRealtimeAdapter } from './realtime-transport'
 import getSyncAdapter from './sync'
 
 export type SyncMethod<T extends any[]> = (callback: (...data: T) => void) => Subscription
@@ -33,15 +33,26 @@ function isNumber(data: model.IQChatRoom | number): data is number {
 }
 
 export type RealtimeAdapter = ReturnType<typeof getRealtimeAdapter>
-export default function getRealtimeAdapter(storage: Storage, api: ApiRequester) {
-  const mqtt = getMqttAdapter(storage)
+export default function getRealtimeAdapter(storage: Storage, api: ApiRequester, opts?: any) {
+  const mqtt: any = getUnifiedRealtimeAdapter(storage, opts || {})
   const logger = getLogger(storage)
   const sync = getSyncAdapter({
     s: storage,
     api: api,
-    isMqttConnected: () => mqtt.mqtt?.connected === true,
+    isMqttConnected: () => mqtt.connected === true,
     logger: (...args: string[]) => logger.log(...args),
   })
+
+  try {
+    mqtt.onResync?.((jitterMs: number) => {
+      setTimeout(() => {
+        try {
+          sync.synchronize(storage.getLastMessageId())
+          sync.synchronizeEvent(storage.getLastEventId())
+        } catch (_) {}
+      }, jitterMs || 0)
+    })
+  } catch (_) {}
 
   // region emitter
   const newMessage$ = xs.merge(fromSync(sync.onNewMessage), fromSync(mqtt.onNewMessage))

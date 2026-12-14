@@ -570,6 +570,19 @@ export const synchronizeEvent: ApiRequest<
 
 export const appConfig: ApiRequest<withHeaders> = compose(useGetUrl('/config'), useHeaders())
 
+export const realtimeToken: ApiRequest<withCredentials> = compose(
+  useGetUrl('/realtime_token'),
+  useCredentials()
+)
+
+export const realtimeRoomToken: ApiRequest<
+  { roomId: string } & withCredentials
+> = compose(
+  useGetUrl('/realtime_room_token'),
+  useCredentials(),
+  useParams((o) => ({ room_id: o.roomId }))
+)
+
 export const searchMessagesV2: ApiRequest<
   {
     query: string

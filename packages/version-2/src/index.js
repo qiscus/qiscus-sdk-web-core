@@ -57,6 +57,9 @@ class QiscusSDK {
     this.enableEventReport = false
     this.enableRealtime = true
     this.enableRealtimeCheck = true
+    this.realtimeTransport = 'mqtt'
+    this.realtimeUrl = null
+    this.enableRealtimeGateway = true
     this.enableSync = true
     this.enableSyncEvent = false
     this.expiredTokenAdapter = null;
@@ -345,6 +348,15 @@ class QiscusSDK {
           this.enableSync = setterHelper(null, cfg.enable_sync, this.enableSync)
           this.enableSyncEvent = setterHelper(null, cfg.enable_sync_event, this.enableSyncEvent)
           this._autoRefreshToken = setterHelper(null, cfg.auto_refresh_token, false)
+          if (['mqtt', 'both', 'phoenix'].includes(cfg.realtime_transport)) {
+            this.realtimeTransport = cfg.realtime_transport
+          }
+          this.realtimeUrl = cfg.realtime_url || null
+          this.enableRealtimeGateway = setterHelper(
+            config.enableRealtimeGateway,
+            cfg.enable_realtime_gateway,
+            true
+          ) !== false
         }
       } catch (err) {
         this.logger('got error when trying to get app config', err)
@@ -352,6 +364,10 @@ class QiscusSDK {
       }
     } else {
       this.isConfigLoaded = true
+    }
+
+    if (config.enableRealtimeGateway != null) {
+      this.enableRealtimeGateway = config.enableRealtimeGateway !== false
     }
 
     // set Event Listeners
