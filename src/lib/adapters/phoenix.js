@@ -120,6 +120,19 @@ export default class PhoenixAdapter {
     this.emitter = mitt()
     this.wanted = false
     this.rooms = new Set() // room ids (strings) the SDK wants
+    // who wants each room: 'room' (chat), 'event' (custom events) or
+    // 'publish' (a queued custom_event push). A room stays joined while
+    // at least one source remains, so one feature leaving never drops
+    // the room the other feature is using.
+    this.roomSources = new Map() // room id -> Set of sources
+    this.customEventQueue = new Map() // room id -> queued data payloads
+    // gateway limit is 5/s per socket per room, burst 10: the queue holds at
+    // most 10 per room and drains one push per 200ms. An item older than
+    // the TTL (the dedup window of CustomEventAdapter) is dropped, not sent.
+    this.customEventQueueMax = 10
+    this.customEventTtlMs = 5000
+    this.customEventGapMs = 200
+    this.customEventTimers = new Map() // room id -> drain timer
     this.roomRetry = new Map() // room id -> { timer, attempt }
     this.attempt = 0
     this.reconnectTimer = null
@@ -173,6 +186,7 @@ export default class PhoenixAdapter {
     this.roomRetry.forEach((r) => clearTimeout(r.timer))
     this.roomRetry.clear()
     this.roomQueue.clear()
+    this._dropPublishState()
     this.pumpGen += 1
     this.pumping = false
     this.socket.close(1000, 'stop')
@@ -182,6 +196,8 @@ export default class PhoenixAdapter {
   reset() {
     this.stop()
     this.rooms.clear()
+    this.roomSources.clear()
+    this.customEventQueue.clear()
     this.everConnected = false
     this.attempt = 0
     this.live = false
@@ -297,22 +313,53 @@ export default class PhoenixAdapter {
   }
 
   // #region rooms
-  subscribeRoom(roomId) {
-    if (roomId == null) return
-    const room = String(roomId)
+  _acquireRoom(room, source) {
+    let sources = this.roomSources.get(room)
+    if (sources == null) {
+      sources = new Set()
+      this.roomSources.set(room, sources)
+    }
+    const isNew = !sources.has(source)
+    sources.add(source)
     this.rooms.add(room)
-    if (this.connected) this._queueRoom(room)
+    if (isNew && this.connected) this._queueRoom(room)
   }
 
-  unsubscribeRoom(roomId) {
-    if (roomId == null) return
-    const room = String(roomId)
+  _releaseRoom(room, source) {
+    const sources = this.roomSources.get(room)
+    if (sources != null) {
+      sources.delete(source)
+      if (sources.size > 0) return // another feature still uses this room
+      this.roomSources.delete(room)
+    }
     this.rooms.delete(room)
     const r = this.roomRetry.get(room)
     if (r) clearTimeout(r.timer)
     this.roomRetry.delete(room)
     this.roomQueue.delete(room)
-    this.socket.leave(`room:${room}`)
+    this.socket.leave('room:' + room)
+  }
+
+  subscribeRoom(roomId) {
+    if (roomId == null) return
+    this._acquireRoom(String(roomId), 'room')
+  }
+
+  unsubscribeRoom(roomId) {
+    if (roomId == null) return
+    this._releaseRoom(String(roomId), 'room')
+  }
+
+  // custom events share the room channel with chat: acquire/release the
+  // 'event' source instead of joining/leaving independently
+  subscribeCustomEvent(roomId) {
+    if (roomId == null) return
+    this._acquireRoom(String(roomId), 'event')
+  }
+
+  unsubscribeCustomEvent(roomId) {
+    if (roomId == null) return
+    this._releaseRoom(String(roomId), 'event')
   }
 
   // room tokens are fetched one at a time: sdk-api rate-limits per user and
@@ -357,6 +404,7 @@ export default class PhoenixAdapter {
       await this.socket.join(topic, { token })
       const prev = this.roomRetry.get(room)
       this.roomRetry.set(room, { attempt: prev ? prev.attempt : 0, timer: null, okAt: Date.now() })
+      this._flushCustomEvents(room)
       return 0
     } catch (err) {
       if (!this.wanted || gen !== this.gen) return 0
@@ -384,7 +432,12 @@ export default class PhoenixAdapter {
   }
 
   _forgetRoom(room) {
+    const sources = this.roomSources.get(room)
+    const hadEvent = sources != null && sources.has('event')
     this.rooms.delete(room)
+    this.roomSources.delete(room)
+    if (hadEvent) this.emit('custom-event-room-lost', { roomId: room })
+    this._failCustomEvents(room, 'room forgotten')
     this.roomQueue.delete(room)
     const r = this.roomRetry.get(room)
     if (r) clearTimeout(r.timer)
@@ -417,7 +470,113 @@ export default class PhoenixAdapter {
       .push(topic, 'typing', { status: Number(status) === 1 ? 1 : 0 })
       .catch(() => {})
   }
-  // #endregion
+  /**
+   * Push a custom event on the room channel. The gateway stamps the
+   * sender from the socket token, so only the caller's data goes out.
+   * If the room is not joined yet the push is queued (and the room is
+   * joined for it) and flushed as soon as the join lands; queued pushes
+   * for a room that is forgotten/refused are dropped and logged, never
+   * retried silently forever.
+   * @param {number|string} roomId @param {any} data
+   */
+  publishCustomEvent(roomId, data, opts = {}) {
+    if (roomId == null) return
+    const room = String(roomId)
+    const topic = 'room:' + room
+    if (this.socket.isJoined(topic)) {
+      this._pushCustomEvent(room, data)
+      return
+    }
+    // opts.queue === false (mode 'both': MQTT already carried it): a late
+    // copy after the join would only be a duplicate, so do not queue
+    if (opts.queue === false) {
+      this.logger('custom_event not queued (room not joined)', room)
+      return
+    }
+    this._acquireRoom(room, 'publish')
+    let queue = this.customEventQueue.get(room)
+    if (queue == null) {
+      queue = []
+      this.customEventQueue.set(room, queue)
+    }
+    if (queue.length >= this.customEventQueueMax) {
+      queue.shift()
+      this.logger('custom_event queue full: dropping oldest', room)
+    }
+    queue.push({ data, expiry: Date.now() + this.customEventTtlMs })
+    if (this.connected) this._queueRoom(room)
+  }
+
+  // drain one push per customEventGapMs (gateway rate limit), dropping
+  // expired items; the join the queue bought is released when it is empty
+  _flushCustomEvents(room) {
+    if (this.customEventTimers.has(room)) return
+    const queue = this.customEventQueue.get(room)
+    if (queue == null) return
+    const step = () => {
+      this.customEventTimers.delete(room)
+      const q = this.customEventQueue.get(room)
+      if (q == null) return
+      const now = Date.now()
+      let item = q.shift()
+      while (item != null && item.expiry <= now) {
+        this.logger('custom_event expired in queue: dropped', room)
+        item = q.shift()
+      }
+      if (item != null) this._pushCustomEvent(room, item.data)
+      if (q.length > 0 && this.wanted) {
+        this.customEventTimers.set(room, setTimeout(step, this.customEventGapMs))
+        return
+      }
+      this.customEventQueue.delete(room)
+      // chat or a custom-event subscription may still want the room
+      this._releaseRoom(room, 'publish')
+    }
+    step()
+  }
+
+  _failCustomEvents(room, reason) {
+    const timer = this.customEventTimers.get(room)
+    if (timer != null) clearTimeout(timer)
+    this.customEventTimers.delete(room)
+    const queue = this.customEventQueue.get(room)
+    if (queue == null || queue.length === 0) return
+    this.customEventQueue.delete(room)
+    this.logger('custom_event dropped', room, queue.length, reason)
+  }
+
+  // stop(): the socket is closing, so no leave is sent; just clear the
+  // queue and let go of every 'publish' hold on a room
+  _dropPublishState() {
+    this.customEventTimers.forEach((t) => clearTimeout(t))
+    this.customEventTimers.clear()
+    this.customEventQueue.forEach((q, room) => {
+      if (q.length > 0) this.logger('custom_event dropped', room, q.length, 'stopped')
+    })
+    this.customEventQueue.clear()
+    this.roomSources.forEach((sources, room) => {
+      if (!sources.delete('publish') || sources.size > 0) return
+      this.roomSources.delete(room)
+      this.rooms.delete(room)
+    })
+  }
+
+  _pushCustomEvent(room, data) {
+    const topic = 'room:' + room
+    return this.socket.push(topic, 'custom_event', { data }).then(
+      (reply) => {
+        const status = reply && reply.status
+        const reason = reply && reply.response && reply.response.reason
+        if ((status != null && status !== 'ok') || reason != null) {
+          this.logger('custom_event rejected', room, reason || status)
+        }
+      },
+      (err) => {
+        this.logger('custom_event push failed', room, err && err.message)
+      }
+    )
+  }
+  // #endregion rooms + custom events
 
   // #region incoming
   _dispatch(topic, event, payload) {
@@ -467,6 +626,19 @@ export default class PhoenixAdapter {
         return M.typingHandler.call(this, `r/${room}/${room}/${user}/t`, String(body))
       case 'room_typing':
         return M.roomTypingHandler.call(this, `r/${room}/typing`, body)
+      case 'custom_event': {
+        const raw = payload.payload !== undefined ? payload.payload : payload
+        const parsed = parseCustomEventPayload(raw)
+        if (parsed == null || typeof parsed !== 'object') {
+          this.logger('custom_event: bad payload', room)
+          return undefined
+        }
+        return this.emit('custom-event', {
+          roomId: room,
+          sender: parsed.sender,
+          data: parsed.data,
+        })
+      }
       case 'room_left':
         // removed from the room: stop wanting it (the server closes the channel)
         this._forgetRoom(room)
@@ -491,6 +663,24 @@ borrowedGetters.forEach((name) => {
   const desc = Object.getOwnPropertyDescriptor(M, name)
   if (desc) Object.defineProperty(PhoenixAdapter.prototype, name, desc)
 })
+
+/**
+ * The gateway pushes custom events as { room_id, payload, ts } where
+ * payload is the MQTT-shaped JSON string { sender, data }. Handle a
+ * payload that already arrived decoded (map) and double-encoded strings.
+ * @return {object|null}
+ */
+export function parseCustomEventPayload(raw) {
+  let value = raw
+  for (let i = 0; i < 2 && typeof value === 'string'; i += 1) {
+    try {
+      value = JSON.parse(value)
+    } catch (_) {
+      return null
+    }
+  }
+  return value != null && typeof value === 'object' ? value : null
+}
 
 function parseInner(payload) {
   const raw = payload && payload.payload

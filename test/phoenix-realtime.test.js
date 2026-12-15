@@ -20,7 +20,11 @@ async function until(fn, ms = 1000) {
 // ---------------------------------------------------------------- fakes
 
 /** A fake gateway: every WebSocket created goes into `sockets`. */
-function fakeGateway({ refuse = () => false, joinReply = () => ({ status: 'ok', response: {} }) } = {}) {
+function fakeGateway({
+  refuse = () => false,
+  joinReply = () => ({ status: 'ok', response: {} }),
+  customEventReply = () => ({ status: 'ok', response: {} }),
+} = {}) {
   const gw = { sockets: [], frames: [] }
   class FakeWS {
     constructor(url) {
@@ -45,6 +49,9 @@ function fakeGateway({ refuse = () => false, joinReply = () => ({ status: 'ok', 
       const [joinRef, ref, topic, event, payload] = msg
       if (event === 'phx_join') {
         const reply = joinReply(topic, payload)
+        if (reply) setTimeout(() => this.serve([joinRef, ref, topic, 'phx_reply', reply]), 0)
+      } else if (event === 'custom_event') {
+        const reply = customEventReply(topic, payload)
         if (reply) setTimeout(() => this.serve([joinRef, ref, topic, 'phx_reply', reply]), 0)
       } else if (event === 'heartbeat' || event === 'phx_leave' || event === 'typing') {
         setTimeout(() => this.serve([joinRef, ref, topic, 'phx_reply', { status: 'ok', response: {} }]), 0)

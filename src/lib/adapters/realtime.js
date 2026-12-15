@@ -69,6 +69,7 @@ export class RealtimeRouter {
     this.emitter = mitt()
     this.seen = new Map() // dedup key -> expiry (ms)
     this.seenTtlMs = 60000
+    this.customEventRooms = new Set() // rooms with a custom-event subscription
     this.loggedIn = false
     this.session = 0 // bumped on logout: late answers of an old session are dropped
     this.timers = new Set()
@@ -112,7 +113,16 @@ export class RealtimeRouter {
         this.mq.closeConnection().catch(() => {})
       }
     })
+    this.px.on('custom-event-room-lost', (evt) => {
+      if (evt != null && evt.roomId != null) this.customEventRooms.delete(String(evt.roomId))
+      this.emit('custom-event-room-lost', evt)
+    })
     this.px.on('resync', ({ jitterMs }) => this._resync(jitterMs))
+    // custom events are delivered by CustomEventAdapter, which also hears
+    // the MQTT copies and dedups across the two transports
+    this.px.on('custom-event', (data) => {
+      if (this.mode !== 'mqtt') this.emit('custom-event', data)
+    })
     // the event's own fields are NOT used: only /sdk/config decides
     this.px.on('transport-changed', () =>
       this._later(this.jitterMs, () => {
@@ -233,6 +243,7 @@ export class RealtimeRouter {
     this.reloadTimer = null
     this.reloadAttempt = 0
     this.seen.clear()
+    this.customEventRooms.clear()
     this.px.reset()
     if (this.mode !== 'phoenix' && this.mq.mqtt != null) this.mq.disconnect()
   }
@@ -268,7 +279,7 @@ export class RealtimeRouter {
   }
   // #endregion
 
-  // #region generic topics (custom events, channels): MQTT only
+  // #region generic topics (channels): MQTT only; custom events below
   subscribe(...args) {
     this.mq.subscribe(...args)
   }
@@ -281,7 +292,53 @@ export class RealtimeRouter {
   subscribeChannel(appId, uniqueId) {
     this.mq.subscribeChannel(appId, uniqueId)
   }
-  // #endregion
+  // Custom events: the MQTT topic for MQTT/both listeners, the room
+  // channel for gateway ones. CustomEventAdapter calls these; on 'both'
+  // both transports are used (they cannot see each other) and the
+  // adapter dedups the copies each one brings back.
+  subscribeCustomEvent(roomId) {
+    if (roomId == null) return
+    const room = String(roomId)
+    this.customEventRooms.add(room)
+    if (this.mode !== 'phoenix') this.mq.subscribe(customEventTopic(room))
+    if (this.mode !== 'mqtt' && !this._customEventBlocked(room)) this.px.subscribeCustomEvent(room)
+  }
+
+  // same participant check as subscribeRoom: sdk-api would answer 400 to
+  // the room token of a room the user is not in (gateway side only; MQTT
+  // behaves as before)
+  _customEventBlocked(room) {
+    if (!this._knownNonParticipant(room)) return false
+    this.logger('custom event not joined on the gateway: not a participant', room)
+    return true
+  }
+
+  unsubscribeCustomEvent(roomId) {
+    if (roomId == null) return
+    const room = String(roomId)
+    this.customEventRooms.delete(room)
+    if (this.mode !== 'phoenix') this.mq.unsubscribe(customEventTopic(room))
+    if (this.mode !== 'mqtt') this.px.unsubscribeCustomEvent(room)
+  }
+
+  // msg is the MQTT-shaped { sender, data }: MQTT gets it verbatim, the
+  // gateway gets only data (it stamps the sender itself)
+  publishCustomEvent(roomId, msg) {
+    if (roomId == null) return
+    const room = String(roomId)
+    if (this.mode !== 'phoenix') {
+      this.mq.publish(customEventTopic(room), JSON.stringify(msg))
+    }
+    if (this.mode !== 'mqtt') {
+      if (!this._customEventBlocked(room)) {
+        // on 'both' MQTT already carried it: do not queue for the join
+        this.px.publishCustomEvent(room, msg != null ? msg.data : undefined, {
+          queue: this.mode !== 'both',
+        })
+      }
+    }
+  }
+  // #endregion generic topics
 
   // #region rooms, typing
   subscribeRoom(roomId) {
@@ -472,10 +529,23 @@ export class RealtimeRouter {
     if (next === 'mqtt') this.px.stop()
     else if (this.loggedIn) this.px.start()
 
+    // custom-event subscriptions follow the transports: the ones the new
+    // mode no longer hears are dropped there, the others are taken up
+    this.customEventRooms.forEach((room) => {
+      const topic = customEventTopic(room)
+      if (next === 'phoenix') this.mq.unsubscribe(topic)
+      else this.mq.subscribe(topic)
+      if (next === 'mqtt') this.px.unsubscribeCustomEvent(room)
+      else if (!this._customEventBlocked(room)) this.px.subscribeCustomEvent(room)
+    })
     // events may have fallen between the two transports
     this._resync(0)
   }
   // #endregion
+}
+
+function customEventTopic(roomId) {
+  return 'r/' + roomId + '/' + roomId + '/e'
 }
 
 function dedupKey(name, data) {

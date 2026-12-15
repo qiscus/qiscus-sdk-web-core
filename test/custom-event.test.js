@@ -109,4 +109,132 @@ describe('CustomEvent', function () {
       expect(callback).to.not.be.called()
     })
   })
+
+  describe('gateway (phoenix/both) transport', () => {
+    let gwAdapter = null
+
+    beforeEach(() => {
+      const handlers = {}
+      const em = {
+        handlers: {},
+        on (name, cb) { this.handlers[name] = cb },
+        emit (name, data) { if (this.handlers[name]) this.handlers[name](data) }
+      }
+      gwAdapter = {
+        calls: [],
+        emitter: em,
+        mqtt: {
+          on (type, callback) { handlers[type] = callback },
+          sendEvent (roomId, payload) {
+            handlers['message']('r/' + roomId + '/' + roomId + '/e', payload)
+          }
+        },
+        on: (...a) => em.on(...a),
+        publishCustomEvent (roomId, msg) { this.calls.push(['publishCustomEvent', roomId, msg]) },
+        subscribeCustomEvent (roomId) { this.calls.push(['subscribeCustomEvent', roomId]) },
+        unsubscribeCustomEvent (roomId) { this.calls.push(['unsubscribeCustomEvent', roomId]) },
+        publish (topic, payload) { this.calls.push(['publish', topic, payload]) },
+        subscribe (topic) { this.calls.push(['subscribe', topic]) },
+        unsubscribe (topic) { this.calls.push(['unsubscribe', topic]) }
+      }
+      customEvent = CustomEvent(gwAdapter, 'agent@example.com')
+    })
+
+    it('publishEvent delegates to the gateway API with {sender, data}, not the MQTT topic', () => {
+      customEvent.publishEvent('99', { playing: true })
+      expect(gwAdapter.calls).to.deep.equal([
+        ['publishCustomEvent', '99', { sender: 'agent@example.com', data: { playing: true } }]
+      ])
+    })
+
+    it('subscribeEvent delegates and delivers gateway events as {sender, data}', () => {
+      const cb = chai.spy(() => {})
+      customEvent.subscribeEvent('99', cb)
+      expect(gwAdapter.calls).to.deep.equal([['subscribeCustomEvent', '99']])
+      gwAdapter.emitter.emit('custom-event', { roomId: '99', sender: 'cust@example.com', data: { track: 'a' } })
+      expect(cb).to.be.called.once
+      expect(cb).to.be.called.with({ sender: 'cust@example.com', data: { track: 'a' } })
+      customEvent.unsubscribeEvent('99')
+      expect(gwAdapter.calls).to.deep.equal([
+        ['subscribeCustomEvent', '99'],
+        ['unsubscribeCustomEvent', '99']
+      ])
+      gwAdapter.emitter.emit('custom-event', { roomId: '99', sender: 'cust@example.com', data: { track: 'b' } })
+      expect(cb).to.be.called.once
+    })
+
+    it('both: the same event on the other transport is deduped (both orders)', () => {
+      const cb = chai.spy(() => {})
+      const payload = JSON.stringify({ sender: 'cust@example.com', data: { track: 'a' } })
+      customEvent.subscribeEvent('99', cb)
+      gwAdapter.mqtt.sendEvent('99', payload)
+      gwAdapter.emitter.emit('custom-event', { roomId: '99', sender: 'cust@example.com', data: { track: 'a' } })
+      expect(cb).to.be.called.once
+      // reverse order for a different payload
+      const payload2 = JSON.stringify({ sender: 'cust@example.com', data: { track: 'b' } })
+      gwAdapter.emitter.emit('custom-event', { roomId: '99', sender: 'cust@example.com', data: { track: 'b' } })
+      gwAdapter.mqtt.sendEvent('99', payload2)
+      expect(cb).to.be.called.twice
+    })
+
+    it('both: dedups across different key order and sender case', () => {
+      const cb = chai.spy(() => {})
+      customEvent.subscribeEvent('99', cb)
+      gwAdapter.mqtt.sendEvent('99', '{"sender":"Agent@Example.com","data":{"b":1,"a":{"y":1,"x":[{"q":1,"p":2}]}}}')
+      gwAdapter.emitter.emit('custom-event', {
+        roomId: '99',
+        sender: 'agent@example.com',
+        data: { a: { x: [{ p: 2, q: 1 }], y: 1 }, b: 1 }
+      })
+      expect(cb).to.be.called.once
+    })
+
+    it('both: dedup does not depend on sender (user_id may differ from token email)', () => {
+      const cb = chai.spy(() => {})
+      customEvent.subscribeEvent('99', cb)
+      gwAdapter.emitter.emit('custom-event', { roomId: '99', sender: 'agent@example.com', data: { k: 1 } })
+      gwAdapter.mqtt.sendEvent('99', JSON.stringify({ sender: 'some-user-id', data: { k: 1 } }))
+      expect(cb).to.be.called.once
+      // different data is still delivered
+      gwAdapter.mqtt.sendEvent('99', JSON.stringify({ sender: 'some-user-id', data: { k: 2 } }))
+      expect(cb).to.be.called.twice
+    })
+
+    it('re-attaches the MQTT listener when the client is replaced', () => {
+      const cb = chai.spy(() => {})
+      customEvent.subscribeEvent('99', cb)
+      const handlers = {}
+      gwAdapter.mqtt = { on (type, f) { handlers[type] = f } }
+      // new client: nothing heard until it announces itself
+      gwAdapter.emitter.emit('connected')
+      expect(handlers.message).to.be.a('function')
+      handlers.message('r/99/99/e', JSON.stringify({ sender: 'x', data: { n: 1 } }))
+      expect(cb).to.be.called.once
+      // same client again: no second listener
+      const first = handlers.message
+      gwAdapter.emitter.emit('reconnect')
+      expect(handlers.message).to.equal(first)
+    })
+
+    it('after the gateway drops the room, the next subscribeEvent joins again', () => {
+      const cb = chai.spy(() => {})
+      customEvent.subscribeEvent('99', cb)
+      gwAdapter.emitter.emit('custom-event-room-lost', { roomId: '99' })
+      gwAdapter.emitter.emit('custom-event', { roomId: '99', sender: 's', data: { n: 1 } })
+      expect(cb).to.not.be.called()
+      customEvent.subscribeEvent('99', cb)
+      expect(gwAdapter.calls.filter((x) => x[0] === 'subscribeCustomEvent')).to.have.length(2)
+      gwAdapter.emitter.emit('custom-event', { roomId: '99', sender: 's', data: { n: 2 } })
+      expect(cb).to.be.called.once
+    })
+
+    it('both: a repeat on the SAME transport is a new event, not a copy', () => {
+      const cb = chai.spy(() => {})
+      const payload = JSON.stringify({ sender: 'cust@example.com', data: { track: 'a' } })
+      customEvent.subscribeEvent('99', cb)
+      gwAdapter.mqtt.sendEvent('99', payload)
+      gwAdapter.mqtt.sendEvent('99', payload)
+      expect(cb).to.be.called.twice
+    })
+  })
 })
