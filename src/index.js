@@ -714,8 +714,12 @@ class QiscusSDK {
             expiredAt,
             oldToken,
           })
-          this.realtimeAdapter.unsusbcribeUserChannelByToken(oldToken)
-          this.realtimeAdapter.subscribeUserChannelByToken(token)
+          // The refresh callback runs before the adapter stores the new token;
+          // mqtt_config must be requested with it.
+          this.HTTPAdapter.setToken(token)
+          // realtime_id / credentials may change with the token: refetch
+          // mqtt_config, then move the user topics and reconnect if needed.
+          this._reloadMqttConfig()
           this._delayedSync()
         },
         getAuthenticationStatus: () => {
@@ -726,7 +730,9 @@ class QiscusSDK {
       this.userAdapter = new UserAdapter(this.HTTPAdapter)
       this.roomAdapter = new RoomAdapter(this.HTTPAdapter)
 
-      this.realtimeAdapter.subscribeUserChannel()
+      // With mqtt auth the user topics depend on realtime_id, so they are
+      // subscribed once mqtt_config is settled (see _loadMqttCredentials).
+      if (this.enableMqttAuth !== true) this.realtimeAdapter.subscribeUserChannel()
       this._loginGeneration += 1
       this._mqttCredentialsReady = this._loadMqttCredentials(
         this._loginGeneration
@@ -1104,6 +1110,8 @@ class QiscusSDK {
         'realtime: mqtt_config unavailable, connecting anonymously',
         result.error?.message ?? result.error
       )
+      // keep whatever we had (token topics when there is no realtime_id yet)
+      realtime.resubscribeUserChannel()
       return { stale: false, changed: false }
     }
     this.logger(
@@ -1111,7 +1119,30 @@ class QiscusSDK {
         ? 'realtime: using authenticated broker credentials from mqtt_config'
         : 'realtime: mqtt_config has no credentials, connecting anonymously'
     )
-    return { stale: false, changed: realtime.setCredentials(result.credentials) }
+    const changed = realtime.setCredentials(result.credentials)
+    realtime.setRealtimeId(result.realtimeId)
+    // user topics: <realtime_id>/... when present, <token>/... otherwise
+    realtime.resubscribeUserChannel()
+    return { stale: false, changed }
+  }
+
+  /**
+   * Token changed (refresh/reset): realtime_id and credentials are per token,
+   * so fetch mqtt_config again, resubscribe the user topics and reconnect
+   * when the credentials changed.
+   */
+  async _reloadMqttConfig() {
+    if (this.enableMqttAuth !== true) {
+      // no mqtt_config: token topics follow the new token
+      this.realtimeAdapter.resubscribeUserChannel()
+      return
+    }
+    const generation = this._loginGeneration
+    this._mqttCredentialsReady = this._loadMqttCredentials(generation)
+    const { stale, changed } = await this._mqttCredentialsReady
+    if (stale || !changed || generation !== this._loginGeneration) return
+    const realtime = this.realtimeAdapter
+    if (realtime.shouldConnect !== false) realtime.connect()
   }
 
   /**
@@ -1176,7 +1207,14 @@ class QiscusSDK {
     this.selected = null
     this.isInit = false
     this.isLogin = false
+    // unsubscribe the topics actually subscribed (realtime_id or old token)
+    this.realtimeAdapter.unsubscribeUserChannel()
     this.realtimeAdapter.disconnect()
+    // drop per-user broker identity so the next user never inherits it
+    this.realtimeAdapter.clearRealtimeId()
+    this.realtimeAdapter.setCredentials(null)
+    this._loginGeneration += 1
+    this._mqttCredentialsReady = null
     this.userData = {}
   }
 
