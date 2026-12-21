@@ -974,16 +974,27 @@ describe('phoenix realtime: phoenix.4 (no room token for a room the user is not 
       expect(roomTokens(http)).to.deep.equal(['api/v2/sdk/realtime_room_token?room_id=7'])
     })
 
-    it(`${transport}: a room whose list does not name the user asks no room token`, async () => {
+    // spec §2.4: without is_participant the membership is unknown, so the
+    // room is joined; the list may be partial or differ in case (review)
+    it(`${transport}: without is_participant a list that misses the user still joins`, async () => {
       const { http, mq } = make(transport, { id: 7, participants: [cust, { email: 'other@example.com' }] })
+      router.subscribeUserChannel()
+      await until(() => router.px.connected)
+      router.subscribeRoom(7)
+      await until(() => router.px.socket.isJoined('room:7'))
+      expect(roomTokens(http)).to.deep.equal(['api/v2/sdk/realtime_room_token?room_id=7'])
+      // MQTT is unchanged: on both it still subscribes the room topics
+      const mqRooms = mq.calls.filter((c) => c[0] === 'subscribeRoom')
+      expect(mqRooms.length).to.equal(transport === 'both' ? 1 : 0)
+    })
+
+    it(`${transport}: is_participant=false skips the join (no room token)`, async () => {
+      const { http } = make(transport, { id: 7, is_participant: false })
       router.subscribeUserChannel()
       await until(() => router.px.connected)
       router.subscribeRoom(7)
       await tick(20)
       expect(roomTokens(http)).to.deep.equal([])
-      // MQTT is unchanged: on both it still subscribes the room topics
-      const mqRooms = mq.calls.filter((c) => c[0] === 'subscribeRoom')
-      expect(mqRooms.length).to.equal(transport === 'both' ? 1 : 0)
     })
 
     it(`${transport}: is_participant=false from get_room_by_id wins over the list`, async () => {
@@ -1036,6 +1047,22 @@ describe('phoenix realtime: phoenix.4 (no room token for a room the user is not 
   })
 })
 
+describe('phoenix realtime: phoenix.4 (logout on phoenix clears the MQTT buffers)', () => {
+  it('disconnect() with no MQTT client calls clearBuffers; with a client it does not', () => {
+    for (const [hasClient, want] of [[false, 1], [true, 0]]) {
+      const gw = fakeGateway()
+      const mq = fakeMqtt()
+      mq.mqtt = hasClient ? { fake: true } : null
+      let cleared = 0
+      mq.clearBuffers = () => (cleared += 1)
+      const r = new RealtimeRouter(fakeCore(fakeHttp()), mq, { transport: 'phoenix', ...fastOpts(gw), transportChangeJitterMs: 0 })
+      r.disconnect()
+      expect(cleared).to.equal(want)
+      r.px.stop()
+    }
+  })
+})
+
 describe('phoenix realtime: phoenix.4 (leaving phoenix loads broker credentials first)', () => {
   let router
   afterEach(() => router && router.px.stop())
@@ -1081,5 +1108,194 @@ describe('phoenix realtime: phoenix.4 (leaving phoenix loads broker credentials 
     await until(() => router.mode === 'both')
     await tick(10)
     expect(mq.calls.map((c) => c[0])).to.not.include('openConnection')
+  })
+})
+
+describe('phoenix realtime: the online dot (presence:<email>, phoenix.5)', () => {
+  let router
+  afterEach(() => router && router.px.stop())
+
+  const make = (transport, joinReply) => {
+    const http = fakeHttp()
+    const gw = fakeGateway(joinReply ? { joinReply } : {})
+    const mq = fakeMqtt()
+    const core = fakeCore(http)
+    router = new RealtimeRouter(core, mq, { transport, ...fastOpts(gw), transportChangeJitterMs: 0 })
+    return { gw, mq, core, http }
+  }
+  const presenceJoins = (gw) =>
+    gw.frames.filter((f) => f[3] === 'phx_join' && String(f[2]).startsWith('presence:')).map((f) => f[2])
+
+  it('phoenix: joins presence:<email> and maps it to the MQTT "x:<ms>" message', async () => {
+    const { gw, mq } = make('phoenix')
+    const got = []
+    router.on('presence', (p) => got.push(p))
+    router.subscribeUserPresence('cust@example.com') // before the socket: waits
+    router.subscribeUserChannel()
+    await until(() => router.px.socket.isJoined('presence:cust@example.com'))
+    gw.last().push('presence:cust@example.com', 'presence', { user: 'cust@example.com', online: true, ts: 1764750000123 })
+    gw.last().push('presence:cust@example.com', 'presence', { user: 'cust@example.com', online: false, ts: 1764750009000 })
+    await tick(5)
+    expect(got).to.deep.equal([
+      { message: '1:1764750000123', userId: 'cust@example.com' },
+      { message: '0:1764750009000', userId: 'cust@example.com' },
+    ])
+    // nothing is published for presence on the gateway, nothing on MQTT
+    router.publishPresence('agent@example.com', true)
+    await tick(5)
+    expect(gw.frames.filter((f) => String(f[2]).startsWith('presence:') && f[3] !== 'phx_join')).to.deep.equal([])
+    expect(mq.calls.map((c) => c[0])).to.not.include('subscribeUserPresence')
+    expect(mq.calls.map((c) => c[0])).to.not.include('publishPresence')
+  })
+
+  it('the parsed message works with the core presence handler (split on ":")', async () => {
+    const { gw } = make('phoenix')
+    let seen
+    router.on('presence', ({ message }) => (seen = message.split(':')))
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeUserPresence('cust@example.com')
+    await until(() => router.px.socket.isJoined('presence:cust@example.com'))
+    gw.last().push('presence:cust@example.com', 'presence', { online: true, ts: 1764750000123 })
+    await until(() => seen != null)
+    expect(seen[0]).to.equal('1')
+    expect(Number(seen[1].substring(0, 13))).to.equal(1764750000123)
+  })
+
+  it('an event for an email that is not watched (or after unsubscribe) is dropped', async () => {
+    const { gw } = make('phoenix')
+    const got = []
+    router.on('presence', (p) => got.push(p))
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeUserPresence('cust@example.com')
+    await until(() => router.px.socket.isJoined('presence:cust@example.com'))
+    router.unsubscribeUserPresence('cust@example.com')
+    gw.last().push('presence:cust@example.com', 'presence', { online: true, ts: 1 })
+    gw.last().push('presence:other@example.com', 'presence', { online: true, ts: 1 })
+    await tick(5)
+    expect(got).to.deep.equal([])
+    expect(gw.frames.some((f) => f[2] === 'presence:cust@example.com' && f[3] === 'phx_leave')).to.equal(true)
+  })
+
+  it('joins go out one at a time and are joined again after a reconnect', async () => {
+    const { gw } = make('phoenix')
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    ;['a@x.test', 'b@x.test', 'c@x.test'].forEach((e) => router.subscribeUserPresence(e))
+    await until(() => ['a@x.test', 'b@x.test', 'c@x.test'].every((e) => router.px.socket.isJoined(`presence:${e}`)))
+    // one at a time: each join frame was sent after the previous reply
+    const joins = gw.sockets[0].sent.filter((f) => f[3] === 'phx_join' && String(f[2]).startsWith('presence:'))
+    expect(joins.map((f) => f[2])).to.deep.equal(['presence:a@x.test', 'presence:b@x.test', 'presence:c@x.test'])
+    gw.last().serverClose()
+    await until(() => gw.sockets.length === 2 && router.px.socket.isJoined('presence:c@x.test'))
+    expect(presenceJoins(gw).length).to.equal(6)
+  })
+
+  it('presence_disabled (gateway phase 1): no retry on this socket, the dot stays grey', async () => {
+    const { gw } = make('phoenix', (topic) =>
+      String(topic).startsWith('presence:')
+        ? { status: 'error', response: { reason: 'presence_disabled' } }
+        : { status: 'ok', response: {} }
+    )
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeUserPresence('a@x.test')
+    router.subscribeUserPresence('b@x.test')
+    await tick(40)
+    // the first refusal stops the rest: one join, no retries
+    expect(presenceJoins(gw)).to.deep.equal(['presence:a@x.test'])
+    expect(router.px.watched.has('a@x.test')).to.equal(true) // kept for the next socket
+  })
+
+  it('bad_user is final for that email only', async () => {
+    const { gw } = make('phoenix', (topic) =>
+      topic === 'presence:bad'
+        ? { status: 'error', response: { reason: 'bad_user' } }
+        : { status: 'ok', response: {} }
+    )
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeUserPresence('bad')
+    router.subscribeUserPresence('ok@x.test')
+    await until(() => router.px.socket.isJoined('presence:ok@x.test'))
+    await tick(30)
+    expect(presenceJoins(gw).filter((t) => t === 'presence:bad').length).to.equal(1)
+    expect(router.px.watched.has('bad')).to.equal(false)
+  })
+
+  it('a failing presence join backs off along the step table per email, reset on success', async () => {
+    make('phoenix')
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    const px = router.px
+    px.steps = [100, 200, 400, 800]
+    px.random = () => 1 // delay = step
+    px.watched.add('a@x.test')
+    const delays = []
+    const realSetTimeout = global.setTimeout
+    global.setTimeout = (fn, ms) => {
+      delays.push(ms)
+      return 0
+    }
+    try {
+      for (let i = 0; i < 5; i++) {
+        px._retryPresence('a@x.test')
+        px.presenceRetry.delete('a@x.test') // as if the timer had fired and the join failed again
+      }
+    } finally {
+      global.setTimeout = realSetTimeout
+    }
+    expect(delays).to.deep.equal([200, 400, 800, 800, 800])
+    // a successful join resets the count
+    px.watched.delete('a@x.test')
+    router.subscribeUserPresence('a@x.test')
+    await until(() => px.socket.isJoined('presence:a@x.test'))
+    expect(px.presenceAttempts.has('a@x.test')).to.equal(false)
+  })
+
+  it('mqtt and both: presence stays on MQTT u/<id>/s, the gateway is never asked', async () => {
+    for (const mode of ['mqtt', 'both']) {
+      const { gw, mq } = make(mode)
+      router.subscribeUserChannel()
+      if (mode === 'both') await until(() => router.px.connected)
+      router.subscribeUserPresence('cust@example.com')
+      router.unsubscribeUserPresence('cust@example.com')
+      await tick(5)
+      expect(mq.calls.filter((c) => /UserPresence$/.test(c[0]))).to.deep.equal([
+        ['subscribeUserPresence', 'cust@example.com'],
+        ['unsubscribeUserPresence', 'cust@example.com'],
+      ])
+      expect(presenceJoins(gw)).to.deep.equal([])
+      router.px.stop()
+    }
+  })
+
+  it('a move both -> phoenix takes the watched users along, and back', async () => {
+    const { gw, mq, http } = make('both')
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeUserPresence('cust@example.com')
+    router.applyTransport('phoenix', 'wss://gw.example.com', { enable_realtime: false })
+    await until(() => router.px.socket.isJoined('presence:cust@example.com'))
+    expect(mq.calls.filter((c) => /UserPresence$/.test(c[0])).map((c) => c[0])).to.deep.equal([
+      'subscribeUserPresence',
+      'unsubscribeUserPresence',
+    ])
+    router.applyTransport('both', 'wss://gw.example.com', { enable_realtime: true, broker_url: 'b.example' })
+    await tick(5)
+    expect(router.px.watched.has('cust@example.com')).to.equal(false)
+    expect(mq.calls.filter((c) => c[0] === 'subscribeUserPresence').length).to.equal(2)
+    void http
+  })
+
+  it('logout forgets the watched users', async () => {
+    make('phoenix')
+    router.subscribeUserChannel()
+    await until(() => router.px.connected)
+    router.subscribeUserPresence('cust@example.com')
+    router.disconnect()
+    expect(router.presenceWatch.size).to.equal(0)
+    expect(router.px.watched.size).to.equal(0)
   })
 })

@@ -206,6 +206,13 @@ export default class MqttAdapter {
     return mqtt
   }
 
+  // drop what waits for a client (logout while there is none)
+  clearBuffers() {
+    this.subscribtionBuffer.length = 0
+    this.unsubscribtionBuffer.length = 0
+    this.publishBuffer.length = 0
+  }
+
   // the first client of a deferred adapter takes what was buffered while
   // there was none, in the order the buffers keep
   _drainBuffersTo(mqtt) {

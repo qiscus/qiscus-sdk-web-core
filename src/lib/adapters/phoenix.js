@@ -18,6 +18,10 @@ export const RECONNECT_SYNC_JITTER_MS = 3000
 // bad id): final. 403 is a bad/rotated USER token (refresh in flight) and 404
 // a pod whose route table lags: both retry (404 also re-reads the config).
 const ROOM_REFUSED = [400]
+// presence:<email> refusals that are final for the email (bad_user) or for
+// the whole socket (presence_disabled: the gateway runs without the dot)
+const PRESENCE_OFF = 'presence_disabled'
+
 
 export function withTimeout(promise, ms) {
   let t = null
@@ -134,6 +138,13 @@ export default class PhoenixAdapter {
     this.customEventGapMs = 200
     this.customEventTimers = new Map() // room id -> drain timer
     this.roomRetry = new Map() // room id -> { timer, attempt }
+    // the online dot: emails the SDK watches (presence:<email>), joined one
+    // at a time, re-joined on every connect
+    this.watched = new Set()
+    this.presenceRetry = new Map() // email -> timer
+    this.presenceAttempts = new Map() // email -> failed joins in a row (backoff grows)
+    this.presenceChain = Promise.resolve()
+    this.presenceOff = false // the gateway refused presence_disabled on this socket
     this.attempt = 0
     this.reconnectTimer = null
     this.connecting = false
@@ -187,6 +198,9 @@ export default class PhoenixAdapter {
     this.roomRetry.clear()
     this.roomQueue.clear()
     this._dropPublishState()
+    this.presenceRetry.forEach((t) => clearTimeout(t))
+    this.presenceRetry.clear()
+    this.presenceAttempts.clear()
     this.pumpGen += 1
     this.pumping = false
     this.socket.close(1000, 'stop')
@@ -198,6 +212,7 @@ export default class PhoenixAdapter {
     this.rooms.clear()
     this.roomSources.clear()
     this.customEventQueue.clear()
+    this.watched.clear()
     this.everConnected = false
     this.attempt = 0
     this.live = false
@@ -255,6 +270,9 @@ export default class PhoenixAdapter {
         jitterMs: wasConnected ? this.reconnectSyncJitterMs : 0,
       })
       this.rooms.forEach((room) => this._queueRoom(room))
+      // a new socket may run on a gateway that has the dot turned on
+      this.presenceOff = false
+      this.watched.forEach((email) => this._joinPresence(email))
     } catch (err) {
       if (gen !== this.gen) return
       this.logger('connect failed', err && err.message)
@@ -583,6 +601,7 @@ export default class PhoenixAdapter {
     try {
       if (topic === 'user:me') return this._userEvent(event, payload)
       if (topic.startsWith('room:')) return this._roomEvent(topic.slice(5), event, payload)
+      if (topic.startsWith('presence:')) return this._presenceEvent(topic.slice(9), event, payload)
     } catch (err) {
       this.logger('bad event', topic, event, err && err.message)
     }
@@ -653,10 +672,99 @@ export default class PhoenixAdapter {
   }
   // #endregion
 
-  // presence is not carried by the gateway (product decision)
+  // #region presence (the online dot)
+  // Online status is tracked by the gateway from user:me joins: there is
+  // nothing to publish (no 3.5 s loop, no retained message, no last will).
   publishPresence() {}
-  subscribeUserPresence() {}
-  unsubscribeUserPresence() {}
+
+  /** Watch whether `email` (a user of the same app) is online. */
+  subscribeUserPresence(email) {
+    if (email == null || email === '') return
+    const user = String(email)
+    this.watched.add(user)
+    if (this.connected) this._joinPresence(user)
+  }
+
+  unsubscribeUserPresence(email) {
+    if (email == null || email === '') return
+    const user = String(email)
+    this.watched.delete(user)
+    const t = this.presenceRetry.get(user)
+    if (t != null) clearTimeout(t)
+    this.presenceRetry.delete(user)
+    this.presenceAttempts.delete(user)
+    this.socket.leave(`presence:${user}`)
+  }
+
+  // joins go out one at a time (a list of 50 customers must not become 50
+  // parallel joins on a fresh socket)
+  _joinPresence(user) {
+    this.presenceChain = this.presenceChain
+      .then(() => this._joinPresenceNow(user))
+      .catch(() => {})
+    return this.presenceChain
+  }
+
+  async _joinPresenceNow(user) {
+    const topic = `presence:${user}`
+    if (this.presenceOff || !this.watched.has(user) || !this.connected) return
+    if (this.socket.isJoined(topic)) return
+    const gen = this.gen
+    try {
+      await this.socket.join(topic, {})
+      this.presenceAttempts.delete(user)
+    } catch (err) {
+      if (!this.wanted || gen !== this.gen) return
+      const reason = err && err.reply && err.reply.reason
+      this.logger('presence join failed', reason || (err && err.message))
+      if (reason === PRESENCE_OFF) {
+        // phase 1 gateway: the dot stays grey until the next socket
+        this.presenceOff = true
+        return
+      }
+      if (err && err.joinRefused === true) {
+        this.watched.delete(user) // bad_user and other final refusals
+        return
+      }
+      this._retryPresence(user)
+    }
+  }
+
+  _retryPresence(user) {
+    if (!this.wanted || !this.watched.has(user) || this.presenceRetry.has(user)) return
+    // the normal reconnect step table, per email: a gateway that keeps
+    // failing presence:<email> is retried less and less often (review)
+    const attempt = (this.presenceAttempts.get(user) || 0) + 1
+    this.presenceAttempts.set(user, attempt)
+    const step = this.steps[Math.min(attempt, this.steps.length - 1)]
+    const delay = Math.round(step * (0.5 + 0.5 * this.random()))
+    this.presenceRetry.set(
+      user,
+      setTimeout(() => {
+        this.presenceRetry.delete(user)
+        if (this.connected) this._joinPresence(user)
+      }, delay)
+    )
+  }
+
+  _presenceEvent(user, event, payload) {
+    switch (event) {
+      case 'presence': {
+        if (!this.watched.has(user) || payload == null) return undefined
+        const ts = Number(payload.ts) > 0 ? Math.floor(Number(payload.ts)) : Date.now()
+        // the same "x:<ms>" message MQTT u/<email>/s carried
+        const message = `${payload.online === true ? 1 : 0}:${ts}`
+        return this.emit('presence', { message, userId: user })
+      }
+      case 'phx_error':
+      case 'phx_close':
+        if (this.watched.has(user)) this._retryPresence(user)
+        return undefined
+      default:
+        return undefined
+    }
+  }
+  // #endregion
 }
 
 borrowedGetters.forEach((name) => {

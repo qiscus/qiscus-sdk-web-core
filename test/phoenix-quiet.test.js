@@ -57,6 +57,21 @@ describe('phoenix.4: MqttAdapter deferClient', () => {
   })
 })
 
+describe('phoenix.4: logout without an MQTT client drops the buffers (review finding 2)', () => {
+  it('a deferred adapter forgets the old user\'s topics on clearBuffers()', async () => {
+    const adapter = new MqttAdapter(DEAD_BROKER, core(), false, { shouldConnect: false, deferClient: true })
+    adapter.subscribe('userA-token/c')
+    adapter.publish('u/a/s', 1)
+    adapter.clearBuffers()
+    adapter.subscribe('userB-token/c')
+    await adapter.openConnection()
+    const topics = Object.keys(adapter.mqtt._resubscribeTopics)
+    expect(topics).to.include('userB-token/c')
+    expect(topics).to.not.include('userA-token/c')
+    adapter.mqtt.end(true)
+  })
+})
+
 describe('phoenix.4: CustomEventAdapter without an MQTT client', () => {
   it('does not throw when the adapter has no client (phoenix)', () => {
     const fake = { mqtt: null, publish() {}, subscribe() {}, unsubscribe() {} }

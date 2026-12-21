@@ -50,7 +50,8 @@ export function createRealtimeAdapter(core, mqttAdapter, { transport, url, ...op
  * - `both`: MQTT works exactly as today; the gateway runs beside it. Every
  *   incoming event is delivered ONCE (whichever transport brings it first).
  *   Typing is published on both, so tabs on either transport see it.
- * - `phoenix`: gateway only. MQTT stays closed; presence calls are no-ops.
+ * - `phoenix`: gateway only. MQTT stays closed; the online dot comes from
+ *   the gateway's presence:<email> channel (mqtt/both keep MQTT u/<id>/s).
  *   While the gateway is unreachable `connected` is false, so the sync
  *   adapter polls as it does today without MQTT.
  *
@@ -68,6 +69,7 @@ export class RealtimeRouter {
     this.jitterMs = opts.transportChangeJitterMs ?? TRANSPORT_CHANGE_JITTER_MS
     this.emitter = mitt()
     this.seen = new Map() // dedup key -> expiry (ms)
+    this.presenceWatch = new Set() // emails the app watches (the online dot)
     this.seenTtlMs = 60000
     this.customEventRooms = new Set() // rooms with a custom-event subscription
     this.loggedIn = false
@@ -243,9 +245,15 @@ export class RealtimeRouter {
     this.reloadTimer = null
     this.reloadAttempt = 0
     this.seen.clear()
+    this.presenceWatch.clear()
     this.customEventRooms.clear()
     this.px.reset()
     if (this.mode !== 'phoenix' && this.mq.mqtt != null) this.mq.disconnect()
+    // no MQTT client (phoenix): what this user subscribed waits in the
+    // buffers; it must not reach a client built for the next login
+    else if (this.mq.mqtt == null && typeof this.mq.clearBuffers === 'function') {
+      this.mq.clearBuffers()
+    }
   }
 
   getMqttNode() {
@@ -355,22 +363,16 @@ export class RealtimeRouter {
   }
 
   /**
-   * True only when the opened room is known not to have the user: sdk-api's
-   * `is_participant` (get_room_by_id) says false, or, without it, the
-   * participant list is known and does not name the user. Unknown (another
-   * room object, no answer, no or an empty list) is false: the gateway join
-   * goes ahead as before.
+   * True only when sdk-api's `is_participant` (get_room_by_id) says false for
+   * the opened room. Anything else is unknown (another room object, no
+   * answer, a missing flag) and the gateway join goes ahead (spec §2.4:
+   * unknown = join). The participant list is not used: it may be partial or
+   * differ in case from the user id.
    */
   _knownNonParticipant(roomId) {
     const room = this.core.selected
     if (room == null || String(room.id) !== String(roomId)) return false
-    if (room.is_participant === false) return true
-    if (room.is_participant === true) return false
-    const people = room.participants
-    if (!Array.isArray(people) || people.length === 0) return false
-    const me = this.core.user_id
-    if (me == null || me === '') return false
-    return !people.some((p) => p != null && (p.email === me || p.username === me))
+    return room.is_participant === false
   }
 
   unsubscribeRoom(roomId) {
@@ -395,15 +397,37 @@ export class RealtimeRouter {
   }
   // #endregion
 
-  // #region presence: MQTT only, none on `phoenix` (the dot stays grey)
+  // #region presence: MQTT u/<id>/s on mqtt and both (unchanged), the
+  // gateway's presence:<email> on phoenix (it tracks online users itself:
+  // nothing is published there)
   publishPresence(userId, isOnline = true) {
     if (this.mode !== 'phoenix') this.mq.publishPresence(userId, isOnline)
   }
   subscribeUserPresence(userId) {
-    if (this.mode !== 'phoenix') this.mq.subscribeUserPresence(userId)
+    if (userId == null || userId === '') return
+    this.presenceWatch.add(String(userId))
+    if (this.mode === 'phoenix') this.px.subscribeUserPresence(userId)
+    else this.mq.subscribeUserPresence(userId)
   }
   unsubscribeUserPresence(userId) {
-    if (this.mode !== 'phoenix') this.mq.unsubscribeUserPresence(userId)
+    if (userId == null || userId === '') return
+    this.presenceWatch.delete(String(userId))
+    if (this.mode === 'phoenix') this.px.unsubscribeUserPresence(userId)
+    else this.mq.unsubscribeUserPresence(userId)
+  }
+  _movePresence(prev, next) {
+    const toPx = next === 'phoenix'
+    const fromPx = prev === 'phoenix'
+    if (toPx === fromPx) return
+    this.presenceWatch.forEach((user) => {
+      if (toPx) {
+        this.mq.unsubscribeUserPresence(user)
+        this.px.subscribeUserPresence(user)
+      } else {
+        this.px.unsubscribeUserPresence(user)
+        this.mq.subscribeUserPresence(user)
+      }
+    })
   }
   get subscribeRoomPresence() {
     return this.subscribeUserPresence.bind(this)
@@ -479,6 +503,7 @@ export class RealtimeRouter {
     if (next === prev) return
     this.logger(`transport ${prev} -> ${next}`)
     this.mode = next
+    this._movePresence(prev, next)
 
     if (next === 'phoenix') {
       if (this.mq.mqtt != null) this.mq.closeConnection().catch(() => {})
@@ -502,8 +527,8 @@ export class RealtimeRouter {
           if (this.core.selected != null) this.mq.subscribeRoom(this.core.selected.id)
         }
         // leaving phoenix: mqtt_config is never read on phoenix, so fetch the
-        // broker credentials before the first CONNECT (an auth-required
-        // broker must not see an anonymous one)
+        // broker credentials before the first CONNECT. If that fetch fails,
+        // MQTT opens as it did before mqtt_config support (anonymously).
         const core = this.core
         if (
           prev === 'phoenix' &&
