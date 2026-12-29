@@ -98,6 +98,8 @@ class QiscusSDK {
     // user that answers after it is dropped
     this._loginSeq = 0
     this._loginUserId = null
+    // _loginSeq of the latest setUserWithIdentityToken call
+    this._identityLoginSeq = 0
     // mqtt_config request counter: only the latest answer is applied
     this._mqttConfigSeq = 0
     this._mqttConfigSettledSeq = 0
@@ -532,7 +534,8 @@ class QiscusSDK {
 
     this.customEventAdapter = CustomEventAdapter(
       this.realtimeAdapter,
-      () => this.user_id
+      // setUser overwrites user_id before the login succeeds
+      () => this._session?.senderId ?? this.user_id
     )
 
     this.setEventListeners()
@@ -1051,9 +1054,23 @@ class QiscusSDK {
    */
   _switchSession(user) {
     const prev = this._session
-    const next = { userId: user.email ?? this.user_id, token: user.token }
+    const next = {
+      userId: user.email ?? this.user_id,
+      // the id the app logged in with, may differ from the account email
+      senderId: this.user_id,
+      token: user.token,
+    }
     this._session = next
-    if (prev == null) return
+    if (prev == null) {
+      // first login since a logout: what was asked while logged out is not
+      // this user's
+      if (this._userEpoch > 0) {
+        this._userEpoch += 1
+        if (this.selected != null) this.exitChatRoom()
+        this._dropPendingWork()
+      }
+      return
+    }
     const userChanged = prev.userId !== next.userId
     if (!userChanged && prev.token === next.token) return
     if (userChanged) {
@@ -1166,6 +1183,7 @@ class QiscusSDK {
     const seq = ++this._loginSeq
     const userId = data.user.email
     this._loginUserId = userId
+    this._identityLoginSeq = seq
     let waitingConfig = setInterval(() => {
       if (!this.isConfigLoaded) {
         if (this.debugMode) {
@@ -1356,12 +1374,31 @@ class QiscusSDK {
   }
 
   async logout() {
-    await this.expiredTokenAdapter.logout()
-    this.expiredTokenAdapter.dispose?.()
+    // a login still in flight must not bring a session back
+    this._loginSeq += 1
+    this._loginUserId = null
+    const expiredTokenAdapter = this.expiredTokenAdapter
+    const userId = this._session?.senderId ?? this.user_id
+    const request = expiredTokenAdapter.logout()
+    try {
+      await request
+    } finally {
+      // also when the request failed (offline, 5xx): the user asked to leave.
+      // Logged in again meanwhile: the new session stays.
+      expiredTokenAdapter.dispose?.()
+      if (expiredTokenAdapter === this.expiredTokenAdapter) {
+        this._clearSession(userId)
+      }
+    }
+  }
+
+  _clearSession(userId) {
     clearInterval(this.presensePublisherId)
-    this.publishOnlinePresence(false)
+    clearInterval(setBackToOnline)
+    this._publishOfflineLater(userId)
     this.selected = null
-    this.isInit = false
+    // an identity token login started meanwhile has already set isInit
+    if (this._identityLoginSeq !== this._loginSeq) this.isInit = false
     this.isLogin = false
     this.customEventAdapter?.reset()
     // unsubscribe the topics actually subscribed (realtime_id or old token)
@@ -1381,6 +1418,18 @@ class QiscusSDK {
     this.userData = {}
   }
 
+  // only through the client that is live now: a closed connection would buffer
+  // it for the next user's client
+  _publishOfflineLater(userId) {
+    const realtime = this.realtimeAdapter
+    const client = realtime.mqtt
+    setTimeout(() => {
+      if (client != null && realtime.mqtt === client) {
+        realtime.publishPresence(userId, false)
+      }
+    }, 3500)
+  }
+
   get synchronize() {
     return this.syncAdapter.synchronize
   }
@@ -1389,7 +1438,7 @@ class QiscusSDK {
   }
 
   disconnect() {
-    this.logout()
+    return this.logout()
   }
 
   setActiveRoom(room) {
@@ -2046,6 +2095,7 @@ class QiscusSDK {
     )
 
     const extrasToBeSubmitted = self.extras
+    const epoch = this._userEpoch
     return this.userAdapter
       .postComment(
         '' + room.id,
@@ -2062,6 +2112,8 @@ class QiscusSDK {
           pendingComment.markAsSent()
           pendingComment.id = res.id
           pendingComment.before_id = res.comment_before_id
+          // self.selected is now a room of the next user
+          self._assertSameSession(epoch)
           return new Promise((resolve, reject) => resolve(self.selected))
         },
         (err) => {
@@ -2136,12 +2188,14 @@ class QiscusSDK {
   createGroupRoom(name, emails, options) {
     const self = this
     if (!this.isLogin) throw new Error('Please initiate qiscus SDK first')
+    const epoch = this._userEpoch
     return new GroupChatBuilder(this.roomAdapter)
       .withName(name)
       .withOptions(options)
       .addParticipants(emails)
       .create()
       .then((res) => {
+        self._assertSameSession(epoch)
         self.events.emit('group-room-created', res)
         return Promise.resolve(res)
       })
@@ -2160,8 +2214,10 @@ class QiscusSDK {
     if (!Array.isArray(emails)) {
       throw new Error(`emails' must be type of Array`)
     }
+    const epoch = this._userEpoch
     return self.roomAdapter.addParticipantsToGroup(roomId, emails).then(
       (res) => {
+        self._assertSameSession(epoch)
         self.events.emit('participants-added', res)
         return Promise.resolve(res)
       },
@@ -2181,9 +2237,11 @@ class QiscusSDK {
     if (is.not.array(emails)) {
       return Promise.reject(new Error('`emails` must have type of array'))
     }
+    const epoch = this._userEpoch
     return this.roomAdapter
       .removeParticipantsFromGroup(roomId, emails)
       .then((res) => {
+        this._assertSameSession(epoch)
         this.events.emit('participants-removed', emails)
         return Promise.resolve(res)
       })
@@ -2216,8 +2274,10 @@ class QiscusSDK {
    */
   blockUser(email) {
     const self = this
+    const epoch = this._userEpoch
     return self.userAdapter.blockUser(email).then(
       (res) => {
+        self._assertSameSession(epoch)
         self.events.emit('block-user', res)
         return Promise.resolve(res)
       },
@@ -2234,8 +2294,10 @@ class QiscusSDK {
    */
   unblockUser(email) {
     const self = this
+    const epoch = this._userEpoch
     return self.userAdapter.unblockUser(email).then(
       (res) => {
+        self._assertSameSession(epoch)
         self.events.emit('unblock-user', res)
         return Promise.resolve(res)
       },
@@ -2258,6 +2320,7 @@ class QiscusSDK {
     )
   }
   upload(file, callback) {
+    const epoch = this._userEpoch
     let req = request.post(this.uploadURL)
 
     req = this.HTTPAdapter.setupHeaders(req)
@@ -2267,6 +2330,8 @@ class QiscusSDK {
         if (event.direction === 'upload') callback(null, event)
       })
       .then((resp) => {
+        // the caller would post this url as whoever is logged in now
+        this._assertSameSession(epoch)
         const url = resp.body.results.file.url
         callback(null, null, resp.body.results.file.url)
         return Promise.resolve(url)
@@ -2287,6 +2352,7 @@ class QiscusSDK {
    */
   uploadFile(roomId, file) {
     const self = this
+    const epoch = this._userEpoch
     var formData = new FormData()
     formData.append('file', file)
     var xhr = new XMLHttpRequest()
@@ -2296,6 +2362,10 @@ class QiscusSDK {
     xhr.setRequestHeader('qiscus_sdk_token', `${self.userData.token}`)
     xhr.onload = function () {
       if (xhr.status === 200) {
+        // never post one user's file as another
+        if (epoch !== self._userEpoch) {
+          return self.logger('upload dropped, the user logged out or changed')
+        }
         // file(s) uploaded), let's post to comment
         var url = JSON.parse(xhr.response).results.file.url
         self.events.emit('fileupload', url)
@@ -2340,10 +2410,12 @@ class QiscusSDK {
     if (!Array.isArray(commentUniqueIds)) {
       throw new Error(`unique ids' must be type of Array`)
     }
+    const epoch = this._userEpoch
     return this.userAdapter
       .deleteComment(roomId, commentUniqueIds, isForEveryone, isHard)
       .then(
         (res) => {
+          this._assertSameSession(epoch)
           this.events.emit('comment-deleted', {
             roomId,
             commentUniqueIds,

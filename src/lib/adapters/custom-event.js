@@ -69,6 +69,10 @@ export default function CustomEventAdapter (mqttAdapter, userId) {
     if (typeof client.on !== 'function') return
     listenedClient = client
     client.on('message', (topic, payload) => {
+      // after logout / user change the adapter takes its own handler off the
+      // old client: whatever still arrives there is the previous user's
+      const handler = (mqttAdapter.mq ?? mqttAdapter).__mqtt_message_handler
+      if (handler != null && !client.listeners('message').includes(handler)) return
       if (!reTopic.test(topic)) return
       const parsed = tryParse(payload)
       if (parsed == null || typeof parsed !== 'object') return
