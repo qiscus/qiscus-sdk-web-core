@@ -234,8 +234,8 @@ export class RealtimeRouter {
     this.px.stop()
   }
 
-  disconnect() {
-    this.loggedIn = false
+  // forget everything that belongs to the logged in user
+  _dropSession() {
     this.userClosed = false // a closed connection does not outlive the session
     this.reloading = false
     this.session += 1
@@ -248,6 +248,22 @@ export class RealtimeRouter {
     this.presenceWatch.clear()
     this.customEventRooms.clear()
     this.px.reset()
+  }
+
+  // a login over a live session; startUserSession() follows
+  switchSession(userChanged) {
+    if (userChanged) {
+      this._dropSession()
+      this.mq.switchSession(true)
+    } else if (this.mode !== 'mqtt') {
+      // same user, new token: keep the rooms, the socket needs a new token
+      this.px.reconnectNow()
+    }
+  }
+
+  disconnect() {
+    this.loggedIn = false
+    this._dropSession()
     if (this.mode !== 'phoenix' && this.mq.mqtt != null) this.mq.disconnect()
     // no MQTT client (phoenix): what this user subscribed waits in the
     // buffers; it must not reach a client built for the next login
@@ -264,9 +280,40 @@ export class RealtimeRouter {
   // #region user channel (login, token refresh)
   subscribeUserChannel() {
     this.mq.subscribeUserChannel()
+    this.startUserSession()
+  }
+
+  // login: the gateway starts now; with mqtt auth the MQTT user topics follow
+  // later, once mqtt_config is settled
+  startUserSession() {
     this.userClosed = false // a login means: be connected
     this.loggedIn = true
     if (this.mode !== 'mqtt') this.px.start()
+  }
+
+  userTokenRefreshed() {
+    // phoenix does not read mqtt_config: what MQTT had belongs to the old
+    // token, so drop it; it is fetched again when the app leaves phoenix
+    if (this.mode === 'phoenix' && this.core.enableMqttAuth === true) {
+      this.mq.forgetUserIdentity()
+    }
+    // the gateway routes user events by the user token the socket token was
+    // signed for: the socket needs a fresh one
+    if (this.mode !== 'mqtt') this._later(0, () => this.px.reconnectNow())
+  }
+
+  setRealtimeId(realtimeId) {
+    return this.mq.setRealtimeId(realtimeId)
+  }
+
+  clearRealtimeId() {
+    this.mq.clearRealtimeId()
+  }
+
+  resubscribeUserChannel() {
+    // phoenix: MQTT is closed, its user topics wait for the move back
+    if (this.mode === 'phoenix' && this.core.enableMqttAuth === true) return
+    this.mq.resubscribeUserChannel()
   }
 
   subscribeUserChannelByToken(token) {
@@ -527,17 +574,23 @@ export class RealtimeRouter {
           if (this.core.selected != null) this.mq.subscribeRoom(this.core.selected.id)
         }
         // leaving phoenix: mqtt_config is never read on phoenix, so fetch the
-        // broker credentials before the first CONNECT. If that fetch fails,
-        // MQTT opens as it did before mqtt_config support (anonymously).
+        // broker credentials and realtime_id before the first CONNECT. If that
+        // fetch fails, MQTT opens with what it has (anonymously after login).
+        // A request still in flight is waited for too: no user topic is
+        // subscribed before realtime_id is known.
         const core = this.core
+        const pending = core._mqttConfigSettledSeq !== core._mqttConfigSeq
         if (
-          prev === 'phoenix' &&
+          (prev === 'phoenix' || pending) &&
           core.enableMqttAuth === true &&
-          typeof core._loadMqttCredentials === 'function' &&
-          this.mq.credentials == null
+          typeof core._loadMqttCredentials === 'function'
         ) {
           const session = this.session
-          core._loadMqttCredentials(core._loginGeneration).then(
+          const load =
+            prev === 'phoenix'
+              ? core._loadMqttCredentials(core._loginGeneration)
+              : core._mqttLatestLoad
+          load.then(
             (r) => {
               if (session === this.session && !(r && r.stale)) open()
             },

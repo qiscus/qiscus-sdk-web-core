@@ -106,6 +106,13 @@ export default function CustomEventAdapter (mqttAdapter, userId) {
   const getTopic = (roomId) => `r/${roomId}/${roomId}/e`
 
   return {
+    // user change: drop every subscription and the dedup window
+    reset () {
+      Object.keys(subscribedTopics).forEach((topic) =>
+        this.unsubscribeEvent(topic.split('/')[1])
+      )
+      seen.clear()
+    },
     publishEvent (roomId, payload) {
       if (is.undefined(roomId)) throw new Error('`roomId` required')
       if (is.not.string(roomId)) throw new TypeError('`roomId` must have type of string')
