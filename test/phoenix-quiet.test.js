@@ -97,6 +97,8 @@ describe('phoenix.4: mqtt_config only when MQTT is used', () => {
         this.credentials = c
         return true
       },
+      setRealtimeId() {},
+      resubscribeUserChannel() {},
     }
     return { sdk, gets }
   }

@@ -87,6 +87,23 @@ class QiscusSDK {
     this.realtimeTransport = 'mqtt'
     this.realtimeURL = ''
     this._loginGeneration = 0
+    // { userId, token } of the last successful login: setUser overwrites
+    // user_id before the login succeeds
+    this._session = null
+    // bumped on logout / user change: delayed work of the old user is dropped
+    this._userEpoch = 0
+    // a user change still waits for the realtime client to be replaced
+    this._userSwitchPending = false
+    // the latest setUser / setUserWithIdentityToken call: a login for another
+    // user that answers after it is dropped
+    this._loginSeq = 0
+    this._loginUserId = null
+    // _loginSeq of the latest setUserWithIdentityToken call
+    this._identityLoginSeq = 0
+    // mqtt_config request counter: only the latest answer is applied
+    this._mqttConfigSeq = 0
+    this._mqttConfigSettledSeq = 0
+    this._mqttLatestLoad = null
     this._mqttCredentialsReady = null
     this.HTTPAdapter = null
     this.expiredTokenAdapter = null
@@ -388,10 +405,12 @@ class QiscusSDK {
         this._setRead(commentId, commentUniqueId, userId)
     )
     this.realtimeAdapter.on('new-message', async (message) => {
+      const epoch = this._userEpoch
       message = await this._hookAdapter.trigger(
         Hooks.MESSAGE_BEFORE_RECEIVED,
         message
       )
+      if (epoch !== this._userEpoch) return
       // Echo dari MQTT bisa datang waktu pesannya sudah tampil, entah dari
       // pending comment hasil optimistic update atau dari `synchronize()` yang
       // jalan duluan. Kalau di-emit lagi, pesannya kelihatan dobel, jadi dedup
@@ -452,12 +471,15 @@ class QiscusSDK {
       enableSyncEvent: () => this.enableSyncEvent,
       isRealtimeConnected: () => this.realtimeAdapter?.connected === true,
       syncOnlyWhenDisconnected: () => this.syncOnlyWhenDisconnected,
+      getEpoch: () => this._userEpoch,
     })
     this.syncAdapter.on('message.new', async (message) => {
+      const epoch = this._userEpoch
       message = await this._hookAdapter.trigger(
         Hooks.MESSAGE_BEFORE_RECEIVED,
         message
       )
+      if (epoch !== this._userEpoch) return
       if (this.selected != null) {
         const index = findCommentIndex(this.selected.comments, message)
         if (index === -1) {
@@ -512,7 +534,8 @@ class QiscusSDK {
 
     this.customEventAdapter = CustomEventAdapter(
       this.realtimeAdapter,
-      this.user_id
+      // setUser overwrites user_id before the login succeeds
+      () => this._session?.senderId ?? this.user_id
     )
 
     this.setEventListeners()
@@ -702,18 +725,27 @@ class QiscusSDK {
         expiredTokenAdapterGetter: () => this.expiredTokenAdapter,
       })
       this.HTTPAdapter.setToken(this.userData.token)
+      // before anything of this login subscribes
+      this._switchSession(response.user)
 
       let user = response.user
       this._delayedSync = delayed(() => {
         this.synchronize()
         this.synchronizeEvent()
       }, 500)
-      this.expiredTokenAdapter = new ExpiredTokenAdapter({
+      // the refresh timer of the previous session must not fire into this one
+      this.expiredTokenAdapter?.dispose?.()
+      const expiredTokenAdapter = new ExpiredTokenAdapter({
         httpAdapter: this.HTTPAdapter,
         refreshToken: user.refresh_token,
         expiredAt: user.token_expires_at,
         userId: this.user_id,
         onTokenRefreshed: (token, refreshToken, expiredAt, oldToken) => {
+          // late answer of a replaced session
+          // or of a logged out one
+          if (this.expiredTokenAdapter !== expiredTokenAdapter) return
+          if (this._session == null) return
+          this._session.token = token
           this.userData.token = token
           this.userData.refresh_token = refreshToken
           this.userData.token_expires_at = expiredAt?.toJSON()
@@ -723,19 +755,32 @@ class QiscusSDK {
             expiredAt,
             oldToken,
           })
-          this.realtimeAdapter.unsusbcribeUserChannelByToken(oldToken)
-          this.realtimeAdapter.subscribeUserChannelByToken(token)
+          // The refresh callback runs before the adapter stores the new token;
+          // mqtt_config must be requested with it.
+          this.HTTPAdapter.setToken(token)
+          // gateway (both / phoenix): reconnect the socket with the new token
+          if (typeof this.realtimeAdapter.userTokenRefreshed === 'function')
+            this.realtimeAdapter.userTokenRefreshed()
+          // realtime_id / credentials may change with the token: refetch
+          // mqtt_config, then move the user topics and reconnect if needed.
+          this._reloadMqttConfig()
           this._delayedSync()
         },
         getAuthenticationStatus: () => {
           return this.user_id != null && this.isLogin
         },
       })
+      this.expiredTokenAdapter = expiredTokenAdapter
 
       this.userAdapter = new UserAdapter(this.HTTPAdapter)
       this.roomAdapter = new RoomAdapter(this.HTTPAdapter)
 
-      this.realtimeAdapter.subscribeUserChannel()
+      // With mqtt auth the user topics depend on realtime_id, so they are
+      // subscribed once mqtt_config is settled (see _loadMqttCredentials).
+      // The gateway (both / phoenix) does not wait for mqtt_config.
+      if (this.enableMqttAuth !== true) this.realtimeAdapter.subscribeUserChannel()
+      else if (typeof this.realtimeAdapter.startUserSession === 'function')
+        this.realtimeAdapter.startUserSession()
       this._loginGeneration += 1
       this._mqttCredentialsReady = this._loadMqttCredentials(
         this._loginGeneration
@@ -881,15 +926,13 @@ class QiscusSDK {
      * @param {string} data MQTT Payload with format of "x:xxxxxxxxxxxxx"
      */
     self.events.on('presence', ({ message, userId }) => {
-      const payload = message.split(':')
-      if (this.chatmateStatus !== payload[0]) {
-        this.chatmateStatus =
-          payload[0] === 1
-            ? 'Online'
-            : `Last seen ${distanceInWordsToNow(
-                Number(payload[1].substring(0, 13))
-              )}`
-      }
+      // "1", "0", "1:<ms>" or "0:<ms>"
+      const [status, timestamp] = String(message).split(':')
+      const lastSeen = Number(timestamp?.substring(0, 13))
+      if (status === '1') this.chatmateStatus = 'Online'
+      else if (lastSeen > 0) {
+        this.chatmateStatus = `Last seen ${distanceInWordsToNow(lastSeen)}`
+      } else this.chatmateStatus = 'Offline'
       if (self.options.presenceCallback)
         self.options.presenceCallback(message, userId)
     })
@@ -1005,6 +1048,65 @@ class QiscusSDK {
   }
 
   /**
+   * A login over a live session (no logout in between). When the user
+   * changed, nothing of the previous one may carry over; when only the token
+   * changed, the rooms stay.
+   */
+  _switchSession(user) {
+    const prev = this._session
+    const next = {
+      userId: user.email ?? this.user_id,
+      // the id the app logged in with, may differ from the account email
+      senderId: this.user_id,
+      token: user.token,
+    }
+    this._session = next
+    if (prev == null) {
+      // first login since a logout: what was asked while logged out is not
+      // this user's
+      if (this._userEpoch > 0) {
+        this._userEpoch += 1
+        if (this.selected != null) this.exitChatRoom()
+        this._dropPendingWork()
+      }
+      return
+    }
+    const userChanged = prev.userId !== next.userId
+    if (!userChanged && prev.token === next.token) return
+    if (userChanged) {
+      this._userEpoch += 1
+      this._userSwitchPending = true
+      this.customEventAdapter?.reset()
+      this.selected = null
+      this.chatmateStatus = null
+      this.isTypingStatus = null
+      this._dropPendingWork()
+    }
+    this.realtimeAdapter.switchSession(userChanged)
+  }
+
+  // unsent comments of the previous user must never be retried with the token
+  // of the next one
+  _dropPendingWork() {
+    this._pendingComments = []
+    this._pendingCommentsCount = {}
+    this.isLoading = false
+  }
+
+  // for a request whose answer arrives after a logout or user change
+  _staleSessionError() {
+    const error = new Error(
+      'Qiscus: request dropped, the user logged out or changed'
+    )
+    error.code = 'QISCUS_STALE_SESSION'
+    return error
+  }
+
+  _assertSameSession(epoch) {
+    if (epoch !== this._userEpoch) throw this._staleSessionError()
+  }
+
+  /**
    * Setting Up User Credentials for next API Request
    * @param userId {string} - client userId (will be used for login or register)
    * @param key {string} - client unique key
@@ -1029,6 +1131,11 @@ class QiscusSDK {
     }
     if (this.avatar_url) params.avatar_url = this.avatar_url
 
+    const seq = ++this._loginSeq
+    this._loginUserId = userId
+    const superseded = () =>
+      seq !== this._loginSeq && userId !== this._loginUserId
+
     return new Promise((resolve, reject) => {
       let waitingConfig = setInterval(() => {
         if (!this.isConfigLoaded) {
@@ -1041,6 +1148,12 @@ class QiscusSDK {
           self.events.emit('start-init')
           let login$ = self.authAdapter.loginOrRegister(params).then(
             (response) => {
+              if (superseded()) {
+                // loginOrRegister stored the dropped user's refresh token
+                self.authAdapter.userId = self.userData.email
+                self.authAdapter.refreshToken = self.userData.refresh_token
+                return reject(this._staleSessionError())
+              }
               self.isInit = true
               self.refresh_token = response.user.refresh_token
               self.events.emit('login-success', response)
@@ -1048,7 +1161,7 @@ class QiscusSDK {
               resolve(response)
             },
             (error) => {
-              self.events.emit('login-error', error)
+              if (!superseded()) self.events.emit('login-error', error)
               reject(error)
             }
           )
@@ -1067,6 +1180,10 @@ class QiscusSDK {
     this.username = data.user.username
     this.avatar_url = data.user.avatar_url
     this.isInit = true
+    const seq = ++this._loginSeq
+    const userId = data.user.email
+    this._loginUserId = userId
+    this._identityLoginSeq = seq
     let waitingConfig = setInterval(() => {
       if (!this.isConfigLoaded) {
         if (this.debugMode) {
@@ -1074,6 +1191,8 @@ class QiscusSDK {
         }
       } else {
         clearInterval(waitingConfig)
+        // a later login for another user replaced this one
+        if (seq !== this._loginSeq && userId !== this._loginUserId) return
         this.logger('Config Success!')
         this.events.emit('login-success', data)
         this._upgradeRealtimeAfterLogin()
@@ -1123,11 +1242,18 @@ class QiscusSDK {
    *   response from a previous session is ignored
    * @return {Promise<{ stale: boolean, changed: boolean }>}
    */
-  async _loadMqttCredentials(loginGeneration) {
+  _loadMqttCredentials(loginGeneration) {
+    const seq = ++this._mqttConfigSeq
+    this._mqttLatestLoad = this._requestMqttCredentials(loginGeneration, seq)
+    return this._mqttLatestLoad
+  }
+
+  async _requestMqttCredentials(loginGeneration, seq) {
     if (this.enableMqttAuth !== true) return { stale: false, changed: false }
     // on phoenix there is no broker to log in to (sdk-api answers 404); the
     // router loads them when the app moves back to both
     if (this.realtimeAdapter != null && this.realtimeAdapter.mode === 'phoenix') {
+      this._mqttConfigSettledSeq = seq
       return { stale: false, changed: false }
     }
     const http = this.HTTPAdapter
@@ -1140,11 +1266,20 @@ class QiscusSDK {
     ) {
       return { stale: true, changed: false }
     }
+    if (seq !== this._mqttConfigSeq) {
+      // a newer request was made meanwhile: drop this answer, but settle only
+      // when the newer one does (the login connect waits for this promise)
+      const latest = await this._mqttLatestLoad
+      return { stale: latest.stale, changed: false }
+    }
+    this._mqttConfigSettledSeq = seq
     if (!result.ok) {
       this.logger(
         'realtime: mqtt_config unavailable, connecting anonymously',
         result.error?.message ?? result.error
       )
+      // keep whatever we had (token topics when there is no realtime_id yet)
+      realtime.resubscribeUserChannel()
       return { stale: false, changed: false }
     }
     this.logger(
@@ -1152,7 +1287,30 @@ class QiscusSDK {
         ? 'realtime: using authenticated broker credentials from mqtt_config'
         : 'realtime: mqtt_config has no credentials, connecting anonymously'
     )
-    return { stale: false, changed: realtime.setCredentials(result.credentials) }
+    const changed = realtime.setCredentials(result.credentials)
+    realtime.setRealtimeId(result.realtimeId)
+    // user topics: <realtime_id>/... when present, <token>/... otherwise
+    realtime.resubscribeUserChannel()
+    return { stale: false, changed }
+  }
+
+  /**
+   * Token changed (refresh/reset): realtime_id and credentials are per token,
+   * so fetch mqtt_config again, resubscribe the user topics and reconnect
+   * when the credentials changed.
+   */
+  async _reloadMqttConfig() {
+    if (this.enableMqttAuth !== true) {
+      // no mqtt_config: token topics follow the new token
+      this.realtimeAdapter.resubscribeUserChannel()
+      return
+    }
+    const generation = this._loginGeneration
+    this._mqttCredentialsReady = this._loadMqttCredentials(generation)
+    const { stale, changed } = await this._mqttCredentialsReady
+    if (stale || !changed || generation !== this._loginGeneration) return
+    const realtime = this.realtimeAdapter
+    if (realtime.shouldConnect !== false) realtime.connect()
   }
 
   /**
@@ -1164,11 +1322,13 @@ class QiscusSDK {
   _connectRealtimeAfterLogin() {
     const generation = this._loginGeneration
     if (this.enableMqttAuth !== true || this._mqttCredentialsReady == null) {
+      this._userSwitchPending = false
       this.realtimeAdapter.connect()
       return
     }
     this._mqttCredentialsReady.then(({ stale }) => {
       if (stale || generation !== this._loginGeneration) return
+      this._userSwitchPending = false
       this.realtimeAdapter.connect()
     })
   }
@@ -1176,13 +1336,16 @@ class QiscusSDK {
   /**
    * `setUserWithIdentityToken` path: this path never reconnected after login
    * (it keeps the connection opened in `init`), so only reconnect when
-   * credentials actually changed. Without credentials nothing changes.
+   * credentials actually changed. Without credentials nothing changes. After
+   * a user change it always reconnects: client id and will name the user.
    */
   _upgradeRealtimeAfterLogin() {
     if (this._mqttCredentialsReady == null) return
     const generation = this._loginGeneration
     this._mqttCredentialsReady.then(({ stale, changed }) => {
-      if (stale || !changed || generation !== this._loginGeneration) return
+      if (stale || generation !== this._loginGeneration) return
+      if (!changed && !this._userSwitchPending) return
+      this._userSwitchPending = false
       const realtime = this.realtimeAdapter
       if (realtime.shouldConnect !== false) realtime.connect()
     })
@@ -1211,14 +1374,60 @@ class QiscusSDK {
   }
 
   async logout() {
-    await this.expiredTokenAdapter.logout()
+    // a login still in flight must not bring a session back
+    this._loginSeq += 1
+    this._loginUserId = null
+    const expiredTokenAdapter = this.expiredTokenAdapter
+    const userId = this._session?.senderId ?? this.user_id
+    const request = expiredTokenAdapter.logout()
+    try {
+      await request
+    } finally {
+      // also when the request failed (offline, 5xx): the user asked to leave.
+      // Logged in again meanwhile: the new session stays.
+      expiredTokenAdapter.dispose?.()
+      if (expiredTokenAdapter === this.expiredTokenAdapter) {
+        this._clearSession(userId)
+      }
+    }
+  }
+
+  _clearSession(userId) {
     clearInterval(this.presensePublisherId)
-    this.publishOnlinePresence(false)
+    clearInterval(setBackToOnline)
+    this._publishOfflineLater(userId)
     this.selected = null
-    this.isInit = false
+    // an identity token login started meanwhile has already set isInit
+    if (this._identityLoginSeq !== this._loginSeq) this.isInit = false
     this.isLogin = false
+    this.customEventAdapter?.reset()
+    // unsubscribe the topics actually subscribed (realtime_id or old token)
+    this.realtimeAdapter.unsubscribeUserChannel()
     this.realtimeAdapter.disconnect()
+    // drop per-user broker identity so the next user never inherits it
+    this.realtimeAdapter.clearRealtimeId()
+    this.realtimeAdapter.setCredentials(null)
+    this._loginGeneration += 1
+    this._mqttCredentialsReady = null
+    this._session = null
+    this._userEpoch += 1
+    this._dropPendingWork()
+    // the open client still carries this user's client id, will and
+    // credentials: the next login has to replace it
+    this._userSwitchPending = true
     this.userData = {}
+  }
+
+  // only through the client that is live now: a closed connection would buffer
+  // it for the next user's client
+  _publishOfflineLater(userId) {
+    const realtime = this.realtimeAdapter
+    const client = realtime.mqtt
+    setTimeout(() => {
+      if (client != null && realtime.mqtt === client) {
+        realtime.publishPresence(userId, false)
+      }
+    }, 3500)
   }
 
   get synchronize() {
@@ -1229,7 +1438,7 @@ class QiscusSDK {
   }
 
   disconnect() {
-    this.logout()
+    return this.logout()
   }
 
   setActiveRoom(room) {
@@ -1257,7 +1466,10 @@ class QiscusSDK {
     this.selected = room
     // found a bug where there's a race condition, subscribing to mqtt
     // while mqtt is still connecting, so we'll have to do this hack
+    const epoch = this._userEpoch
     const initialSubscribe = setInterval(() => {
+      // the user logged out or changed meanwhile
+      if (epoch !== this._userEpoch) return clearInterval(initialSubscribe)
       // Clear Interval when realtimeAdapter has been Populated
 
       if (this.debugMode) {
@@ -1306,11 +1518,13 @@ class QiscusSDK {
 
     this.isLoading = true
     this.isTypingStatus = ''
+    const epoch = this._userEpoch
 
     // Create room
     return this.roomAdapter
       .getOrCreateRoom(userId, options, distinctId)
       .then(async (resp) => {
+        this._assertSameSession(epoch)
         const room = new Room(resp)
 
         this.updateLastReceivedComment(room.last_comment_id)
@@ -1325,6 +1539,7 @@ class QiscusSDK {
         room.comments = await Promise.all(
           room.comments.map((comment) => mapIntercept(comment))
         )
+        this._assertSameSession(epoch)
 
         this.setActiveRoom(room)
         // id of last comment on this room
@@ -1344,8 +1559,10 @@ class QiscusSDK {
           })
       })
       .catch((err) => {
-        console.error('Error when creating room', err)
-        this.isLoading = false
+        if (epoch === this._userEpoch) {
+          console.error('Error when creating room', err)
+          this.isLoading = false
+        }
         return Promise.reject(err)
       })
   }
@@ -1379,10 +1596,12 @@ class QiscusSDK {
     const self = this
     self.isLoading = true
     self.isTypingStatus = ''
+    const epoch = this._userEpoch
 
     return self.roomAdapter
       .getRoomById(id)
       .then(async (resp) => {
+        this._assertSameSession(epoch)
         const roomData = resp.results.room
         const comments = []
         for (const comment of resp.results.comments.reverse()) {
@@ -1395,6 +1614,7 @@ class QiscusSDK {
         // .map((it) =>
         //   this._hookAdapter.trigger(Hooks.MESSAGE_BEFORE_RECEIVED, it)
         // );
+        this._assertSameSession(epoch)
         const room = new Room({
           ...roomData,
           comments,
@@ -1418,7 +1638,9 @@ class QiscusSDK {
         return room
       })
       .catch((error) => {
-        console.error('Error getting room by id', error)
+        if (epoch === this._userEpoch) {
+          console.error('Error getting room by id', error)
+        }
         return Promise.reject(error)
       })
   }
@@ -1433,10 +1655,12 @@ class QiscusSDK {
     const self = this
     self.isLoading = true
     self.isTypingStatus = ''
+    const epoch = this._userEpoch
 
     return self.roomAdapter
       .getOrCreateRoomByUniqueId(id, roomName, avatarURL)
       .then(async (response) => {
+        this._assertSameSession(epoch)
         // make sure the room hasn't been pushed yet
         let room = new Room(response)
         self.updateLastReceivedComment(room.last_comment_id)
@@ -1445,6 +1669,7 @@ class QiscusSDK {
         room.comments = await Promise.all(
           room.comments.map((it) => mapIntercept(it))
         )
+        this._assertSameSession(epoch)
         self.setActiveRoom(room)
         self.isLoading = false
         const lastComment = room.comments[room.comments.length - 1]
@@ -1483,6 +1708,7 @@ class QiscusSDK {
   }
 
   loadComments(roomId, options = {}) {
+    const epoch = this._userEpoch
     return this.userAdapter
       .loadComments(roomId, options)
       .then(async (comments_) => {
@@ -1496,6 +1722,7 @@ class QiscusSDK {
           )
         }
 
+        this._assertSameSession(epoch)
         if (this.selected != null) {
           this.selected.receiveComments(comments.reverse())
           this.sortComments()
@@ -1550,8 +1777,10 @@ class QiscusSDK {
   }
 
   updateProfile(user) {
+    const epoch = this._userEpoch
     return this.userAdapter.updateProfile(user).then(
       (res) => {
+        if (epoch !== this._userEpoch) return
         this.events.emit('profile-updated', user)
         this.userData = res
         return Promise.resolve(res)
@@ -1610,6 +1839,7 @@ class QiscusSDK {
     extras
   ) {
     const self = this
+    const epoch = this._userEpoch
     // set extra data, etc
     if (self.options.prePostCommentCallback) {
       self.options.prePostCommentCallback(commentMessage)
@@ -1668,6 +1898,8 @@ class QiscusSDK {
       }
     )
     messageData = self.prepareCommentToBeSubmitted(messageData)
+    // never post what one user wrote with the token of another
+    this._assertSameSession(epoch)
 
     if (self.selected) self.selected.comments.push(messageData)
 
@@ -1686,6 +1918,11 @@ class QiscusSDK {
       res = await this._hookAdapter.trigger(Hooks.MESSAGE_BEFORE_RECEIVED, res)
       Object.assign(messageData, res)
 
+      // sent, but that session is gone: tell the caller, not the callbacks
+      if (epoch !== this._userEpoch) {
+        messageData.markAsSent()
+        return messageData
+      }
       if (!self.selected) return Promise.resolve(messageData)
       // When the posting succeeded, we mark the Comment as sent,
       // so all the interested party can be notified.
@@ -1724,7 +1961,10 @@ class QiscusSDK {
       ]
       const message = error.message?.toLowerCase() ?? ''
       const isOffline = message.includes('offline')
-      if (whitelistedErrorStatus.includes(error.status) || isOffline) {
+      if (
+        epoch === this._userEpoch &&
+        (whitelistedErrorStatus.includes(error.status) || isOffline)
+      ) {
         this._pendingComments.push(messageData)
         this.logger('Failed sending comment', error)
       }
@@ -1738,6 +1978,7 @@ class QiscusSDK {
   _pendingCommentsCount = {}
   async _retrySendComment(comment) {
     this.logger('Retrying send comment', comment)
+    const epoch = this._userEpoch
 
     this._pendingCommentsCount[comment.unique_id] =
       (this._pendingCommentsCount[comment.unique_id] ?? 0) + 1
@@ -1773,6 +2014,7 @@ class QiscusSDK {
         comment.extras
       )
       .then(async (res) => {
+        if (epoch !== this._userEpoch) return res
         if (this.selected?.id !== comment.room_id) {
           return res
         }
@@ -1853,6 +2095,7 @@ class QiscusSDK {
     )
 
     const extrasToBeSubmitted = self.extras
+    const epoch = this._userEpoch
     return this.userAdapter
       .postComment(
         '' + room.id,
@@ -1869,6 +2112,8 @@ class QiscusSDK {
           pendingComment.markAsSent()
           pendingComment.id = res.id
           pendingComment.before_id = res.comment_before_id
+          // self.selected is now a room of the next user
+          self._assertSameSession(epoch)
           return new Promise((resolve, reject) => resolve(self.selected))
         },
         (err) => {
@@ -1943,12 +2188,14 @@ class QiscusSDK {
   createGroupRoom(name, emails, options) {
     const self = this
     if (!this.isLogin) throw new Error('Please initiate qiscus SDK first')
+    const epoch = this._userEpoch
     return new GroupChatBuilder(this.roomAdapter)
       .withName(name)
       .withOptions(options)
       .addParticipants(emails)
       .create()
       .then((res) => {
+        self._assertSameSession(epoch)
         self.events.emit('group-room-created', res)
         return Promise.resolve(res)
       })
@@ -1967,8 +2214,10 @@ class QiscusSDK {
     if (!Array.isArray(emails)) {
       throw new Error(`emails' must be type of Array`)
     }
+    const epoch = this._userEpoch
     return self.roomAdapter.addParticipantsToGroup(roomId, emails).then(
       (res) => {
+        self._assertSameSession(epoch)
         self.events.emit('participants-added', res)
         return Promise.resolve(res)
       },
@@ -1988,9 +2237,11 @@ class QiscusSDK {
     if (is.not.array(emails)) {
       return Promise.reject(new Error('`emails` must have type of array'))
     }
+    const epoch = this._userEpoch
     return this.roomAdapter
       .removeParticipantsFromGroup(roomId, emails)
       .then((res) => {
+        this._assertSameSession(epoch)
         this.events.emit('participants-removed', emails)
         return Promise.resolve(res)
       })
@@ -2023,8 +2274,10 @@ class QiscusSDK {
    */
   blockUser(email) {
     const self = this
+    const epoch = this._userEpoch
     return self.userAdapter.blockUser(email).then(
       (res) => {
+        self._assertSameSession(epoch)
         self.events.emit('block-user', res)
         return Promise.resolve(res)
       },
@@ -2041,8 +2294,10 @@ class QiscusSDK {
    */
   unblockUser(email) {
     const self = this
+    const epoch = this._userEpoch
     return self.userAdapter.unblockUser(email).then(
       (res) => {
+        self._assertSameSession(epoch)
         self.events.emit('unblock-user', res)
         return Promise.resolve(res)
       },
@@ -2065,6 +2320,7 @@ class QiscusSDK {
     )
   }
   upload(file, callback) {
+    const epoch = this._userEpoch
     let req = request.post(this.uploadURL)
 
     req = this.HTTPAdapter.setupHeaders(req)
@@ -2074,6 +2330,8 @@ class QiscusSDK {
         if (event.direction === 'upload') callback(null, event)
       })
       .then((resp) => {
+        // the caller would post this url as whoever is logged in now
+        this._assertSameSession(epoch)
         const url = resp.body.results.file.url
         callback(null, null, resp.body.results.file.url)
         return Promise.resolve(url)
@@ -2094,6 +2352,7 @@ class QiscusSDK {
    */
   uploadFile(roomId, file) {
     const self = this
+    const epoch = this._userEpoch
     var formData = new FormData()
     formData.append('file', file)
     var xhr = new XMLHttpRequest()
@@ -2103,6 +2362,10 @@ class QiscusSDK {
     xhr.setRequestHeader('qiscus_sdk_token', `${self.userData.token}`)
     xhr.onload = function () {
       if (xhr.status === 200) {
+        // never post one user's file as another
+        if (epoch !== self._userEpoch) {
+          return self.logger('upload dropped, the user logged out or changed')
+        }
         // file(s) uploaded), let's post to comment
         var url = JSON.parse(xhr.response).results.file.url
         self.events.emit('fileupload', url)
@@ -2147,10 +2410,12 @@ class QiscusSDK {
     if (!Array.isArray(commentUniqueIds)) {
       throw new Error(`unique ids' must be type of Array`)
     }
+    const epoch = this._userEpoch
     return this.userAdapter
       .deleteComment(roomId, commentUniqueIds, isForEveryone, isHard)
       .then(
         (res) => {
+          this._assertSameSession(epoch)
           this.events.emit('comment-deleted', {
             roomId,
             commentUniqueIds,

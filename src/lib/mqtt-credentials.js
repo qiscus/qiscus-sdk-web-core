@@ -38,13 +38,26 @@ export function parseMqttCredentials(results) {
 }
 
 /**
+ * Extract `realtime_id` (per-user topic prefix) from the mqtt_config results.
+ * Absent / empty / non-string means "use the token as topic prefix" (old mode).
+ *
+ * @param {any} results
+ * @return {string | null}
+ */
+export function parseRealtimeId(results) {
+  if (results == null || typeof results !== 'object') return null
+  const id = results.realtime_id
+  return typeof id === 'string' && id.length > 0 ? id : null
+}
+
+/**
  * Fetch broker credentials. Never throws: any failure (endpoint not deployed,
  * network error, timeout, malformed body) resolves to `{ ok: false }` so the
  * caller keeps the current (anonymous) connection untouched.
  *
  * @param {() => Promise<any>} request performs the authenticated GET
  * @param {{ timeout?: number }} [options]
- * @return {Promise<{ ok: true, credentials: ({ username: string, password: string } | null) } | { ok: false, error: any }>}
+ * @return {Promise<{ ok: true, realtimeId: (string | null), credentials: ({ username: string, password: string } | null) } | { ok: false, error: any }>}
  */
 export async function fetchMqttCredentials(
   request,
@@ -58,5 +71,9 @@ export async function fetchMqttCredentials(
   if (results == null) {
     return { ok: false, error: new Error('mqtt_config has no results') }
   }
-  return { ok: true, credentials: parseMqttCredentials(results) }
+  return {
+    ok: true,
+    credentials: parseMqttCredentials(results),
+    realtimeId: parseRealtimeId(results),
+  }
 }

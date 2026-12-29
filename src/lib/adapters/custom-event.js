@@ -4,6 +4,9 @@ import mitt from 'mitt'
 export default function CustomEventAdapter (mqttAdapter, userId) {
   const events = mitt()
   const subscribedTopics = {}
+  // a getter follows user changes; a plain id is taken as is
+  const currentUserId = () =>
+    typeof userId === 'function' ? userId() : userId
 
   // The realtime adapter is either the plain MqttAdapter (MQTT only,
   // behavior unchanged) or the RealtimeRouter, which also carries custom
@@ -66,6 +69,10 @@ export default function CustomEventAdapter (mqttAdapter, userId) {
     if (typeof client.on !== 'function') return
     listenedClient = client
     client.on('message', (topic, payload) => {
+      // after logout / user change the adapter takes its own handler off the
+      // old client: whatever still arrives there is the previous user's
+      const handler = (mqttAdapter.mq ?? mqttAdapter).__mqtt_message_handler
+      if (handler != null && !client.listeners('message').includes(handler)) return
       if (!reTopic.test(topic)) return
       const parsed = tryParse(payload)
       if (parsed == null || typeof parsed !== 'object') return
@@ -106,6 +113,13 @@ export default function CustomEventAdapter (mqttAdapter, userId) {
   const getTopic = (roomId) => `r/${roomId}/${roomId}/e`
 
   return {
+    // user change: drop every subscription and the dedup window
+    reset () {
+      Object.keys(subscribedTopics).forEach((topic) =>
+        this.unsubscribeEvent(topic.split('/')[1])
+      )
+      seen.clear()
+    },
     publishEvent (roomId, payload) {
       if (is.undefined(roomId)) throw new Error('`roomId` required')
       if (is.not.string(roomId)) throw new TypeError('`roomId` must have type of string')
@@ -113,7 +127,7 @@ export default function CustomEventAdapter (mqttAdapter, userId) {
       if (is.not.object(payload)) throw new TypeError('`payload` must have type of object')
 
       const msg = {
-        sender: userId,
+        sender: currentUserId(),
         data: payload
       }
       if (gateway) {
