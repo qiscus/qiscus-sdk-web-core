@@ -79,6 +79,16 @@ class QiscusSDK {
     // anonymously exactly like before.
     this.enableMqttAuth = true
     this._loginGeneration = 0
+    // { userId, token } of the last successful login: setUser overwrites
+    // user_id before the login succeeds
+    this._session = null
+    // bumped on logout / user change: delayed work of the old user is dropped
+    this._userEpoch = 0
+    // a user change still waits for the realtime client to be replaced
+    this._userSwitchPending = false
+    // mqtt_config request counter: only the latest answer is applied
+    this._mqttConfigSeq = 0
+    this._mqttLatestLoad = null
     this._mqttCredentialsReady = null
     this.HTTPAdapter = null
     this.expiredTokenAdapter = null
@@ -693,18 +703,25 @@ class QiscusSDK {
         expiredTokenAdapterGetter: () => this.expiredTokenAdapter,
       })
       this.HTTPAdapter.setToken(this.userData.token)
+      // before anything of this login subscribes
+      this._switchSession(response.user)
 
       let user = response.user
       this._delayedSync = delayed(() => {
         this.synchronize()
         this.synchronizeEvent()
       }, 500)
-      this.expiredTokenAdapter = new ExpiredTokenAdapter({
+      // the refresh timer of the previous session must not fire into this one
+      this.expiredTokenAdapter?._setTimer?.(null)
+      const expiredTokenAdapter = new ExpiredTokenAdapter({
         httpAdapter: this.HTTPAdapter,
         refreshToken: user.refresh_token,
         expiredAt: user.token_expires_at,
         userId: this.user_id,
         onTokenRefreshed: (token, refreshToken, expiredAt, oldToken) => {
+          // late answer of a replaced session
+          if (this.expiredTokenAdapter !== expiredTokenAdapter) return
+          if (this._session != null) this._session.token = token
           this.userData.token = token
           this.userData.refresh_token = refreshToken
           this.userData.token_expires_at = expiredAt?.toJSON()
@@ -726,6 +743,7 @@ class QiscusSDK {
           return this.user_id != null && this.isLogin
         },
       })
+      this.expiredTokenAdapter = expiredTokenAdapter
 
       this.userAdapter = new UserAdapter(this.HTTPAdapter)
       this.roomAdapter = new RoomAdapter(this.HTTPAdapter)
@@ -878,15 +896,13 @@ class QiscusSDK {
      * @param {string} data MQTT Payload with format of "x:xxxxxxxxxxxxx"
      */
     self.events.on('presence', ({ message, userId }) => {
-      const payload = message.split(':')
-      if (this.chatmateStatus !== payload[0]) {
-        this.chatmateStatus =
-          payload[0] === 1
-            ? 'Online'
-            : `Last seen ${distanceInWordsToNow(
-                Number(payload[1].substring(0, 13))
-              )}`
-      }
+      // "1", "0", "1:<ms>" or "0:<ms>"
+      const [status, timestamp] = String(message).split(':')
+      const lastSeen = Number(timestamp?.substring(0, 13))
+      if (status === '1') this.chatmateStatus = 'Online'
+      else if (lastSeen > 0) {
+        this.chatmateStatus = `Last seen ${distanceInWordsToNow(lastSeen)}`
+      } else this.chatmateStatus = 'Offline'
       if (self.options.presenceCallback)
         self.options.presenceCallback(message, userId)
     })
@@ -1002,6 +1018,29 @@ class QiscusSDK {
   }
 
   /**
+   * A login over a live session (no logout in between). When the user
+   * changed, nothing of the previous one may carry over; when only the token
+   * changed, the rooms stay.
+   */
+  _switchSession(user) {
+    const prev = this._session
+    const next = { userId: user.email ?? this.user_id, token: user.token }
+    this._session = next
+    if (prev == null) return
+    const userChanged = prev.userId !== next.userId
+    if (!userChanged && prev.token === next.token) return
+    if (userChanged) {
+      this._userEpoch += 1
+      this._userSwitchPending = true
+      this.customEventAdapter?.reset()
+      this.selected = null
+      this.chatmateStatus = null
+      this.isTypingStatus = null
+    }
+    this.realtimeAdapter.switchSession(userChanged)
+  }
+
+  /**
    * Setting Up User Credentials for next API Request
    * @param userId {string} - client userId (will be used for login or register)
    * @param key {string} - client unique key
@@ -1093,7 +1132,13 @@ class QiscusSDK {
    *   response from a previous session is ignored
    * @return {Promise<{ stale: boolean, changed: boolean }>}
    */
-  async _loadMqttCredentials(loginGeneration) {
+  _loadMqttCredentials(loginGeneration) {
+    const seq = ++this._mqttConfigSeq
+    this._mqttLatestLoad = this._requestMqttCredentials(loginGeneration, seq)
+    return this._mqttLatestLoad
+  }
+
+  async _requestMqttCredentials(loginGeneration, seq) {
     if (this.enableMqttAuth !== true) return { stale: false, changed: false }
     const http = this.HTTPAdapter
     const result = await fetchMqttCredentials(() => http.get(MQTT_CONFIG_PATH))
@@ -1104,6 +1149,12 @@ class QiscusSDK {
       realtime == null
     ) {
       return { stale: true, changed: false }
+    }
+    if (seq !== this._mqttConfigSeq) {
+      // a newer request was made meanwhile: drop this answer, but settle only
+      // when the newer one does (the login connect waits for this promise)
+      const latest = await this._mqttLatestLoad
+      return { stale: latest.stale, changed: false }
     }
     if (!result.ok) {
       this.logger(
@@ -1154,11 +1205,13 @@ class QiscusSDK {
   _connectRealtimeAfterLogin() {
     const generation = this._loginGeneration
     if (this.enableMqttAuth !== true || this._mqttCredentialsReady == null) {
+      this._userSwitchPending = false
       this.realtimeAdapter.connect()
       return
     }
     this._mqttCredentialsReady.then(({ stale }) => {
       if (stale || generation !== this._loginGeneration) return
+      this._userSwitchPending = false
       this.realtimeAdapter.connect()
     })
   }
@@ -1166,13 +1219,16 @@ class QiscusSDK {
   /**
    * `setUserWithIdentityToken` path: this path never reconnected after login
    * (it keeps the connection opened in `init`), so only reconnect when
-   * credentials actually changed. Without credentials nothing changes.
+   * credentials actually changed. Without credentials nothing changes. After
+   * a user change it always reconnects: client id and will name the user.
    */
   _upgradeRealtimeAfterLogin() {
     if (this._mqttCredentialsReady == null) return
     const generation = this._loginGeneration
     this._mqttCredentialsReady.then(({ stale, changed }) => {
-      if (stale || !changed || generation !== this._loginGeneration) return
+      if (stale || generation !== this._loginGeneration) return
+      if (!changed && !this._userSwitchPending) return
+      this._userSwitchPending = false
       const realtime = this.realtimeAdapter
       if (realtime.shouldConnect !== false) realtime.connect()
     })
@@ -1215,6 +1271,9 @@ class QiscusSDK {
     this.realtimeAdapter.setCredentials(null)
     this._loginGeneration += 1
     this._mqttCredentialsReady = null
+    this._session = null
+    this._userEpoch += 1
+    this._userSwitchPending = false
     this.userData = {}
   }
 
@@ -1254,7 +1313,10 @@ class QiscusSDK {
     this.selected = room
     // found a bug where there's a race condition, subscribing to mqtt
     // while mqtt is still connecting, so we'll have to do this hack
+    const epoch = this._userEpoch
     const initialSubscribe = setInterval(() => {
+      // the user logged out or changed meanwhile
+      if (epoch !== this._userEpoch) return clearInterval(initialSubscribe)
       // Clear Interval when realtimeAdapter has been Populated
 
       if (this.debugMode) {

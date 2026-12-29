@@ -197,6 +197,40 @@ describe('mqtt_config realtime_id', () => {
       expect(adapter.credentials.username).to.equal('u2')
       expect(adapter.connects).to.equal(1)
     })
+    it('ignores a late answer from an older mqtt_config request', async () => {
+      const { sdk, adapter } = setup([])
+      const pending = []
+      sdk.HTTPAdapter.get = () => new Promise((r) => pending.push(r))
+      const answer = (i, c) => pending[i]({ body: { results: c } })
+      let olderSettled = false
+      const older = sdk._loadMqttCredentials(1).then((r) => {
+        olderSettled = true
+        return r
+      })
+      const newer = sdk._loadMqttCredentials(1)
+      await new Promise((r) => setTimeout(r, 0))
+
+      answer(0, cfg('rt-old', 'u-old'))
+      await new Promise((r) => setTimeout(r, 0))
+      // waits for the newer request: the login connect depends on it
+      expect(olderSettled).to.equal(false)
+      expect(adapter.realtimeId).to.be.null
+      answer(1, cfg('rt-new', 'u-new'))
+      expect(await newer).to.deep.equal({ stale: false, changed: true })
+      expect(await older).to.deep.equal({ stale: false, changed: false })
+
+      // and the other order: the older answer arrives last
+      const first = sdk._loadMqttCredentials(1)
+      const second = sdk._loadMqttCredentials(1)
+      await new Promise((r) => setTimeout(r, 0))
+      answer(3, cfg('rt-3', 'u3'))
+      await second
+      answer(2, cfg('rt-2', 'u2'))
+      await first
+      expect(adapter.realtimeId).to.equal('rt-3')
+      expect(adapter.credentials.username).to.equal('u3')
+      expect(adapter.subs.slice(-3)).to.deep.equal(['rt-3/c', 'rt-3/n', 'rt-3/update'])
+    })
     it('does not reconnect when the refetched config is identical', async () => {
       const { sdk, adapter } = setup([cfg('rt-1'), cfg('rt-1')])
       await sdk._loadMqttCredentials(1)

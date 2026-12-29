@@ -672,6 +672,27 @@ export default class MqttAdapter {
     this._subscribeUserPrefix(next)
   }
 
+  /**
+   * A login over a live session. For another user: unsubscribe everything the
+   * previous one had (so a new client does not resubscribe it) and forget its
+   * realtime_id and credentials. Same user, new token: nothing to do here,
+   * mqtt_config moves the user topics.
+   *
+   * @param {boolean} userChanged
+   */
+  switchSession(userChanged) {
+    if (!userChanged) return
+    this.subscribtionBuffer.length = 0
+    this.unsubscribtionBuffer.length = 0
+    this.publishBuffer.length = 0
+    const topics =
+      this.mqtt == null ? [] : Object.keys(this.mqtt._resubscribeTopics)
+    if (topics.length > 0) this.unsubscribe(topics)
+    this._userTopicPrefix = null
+    this.realtimeId = null
+    this.credentials = null
+  }
+
   publishPresence(userId, isOnline = true) {
     isOnline
       ? this.publish(`u/${userId}/s`, 1, { retain: true })
