@@ -67,7 +67,9 @@ post-login realtime connection waits for this response: when it contains a
 reconnect keeps using them); when the request fails, times out (3s), or
 returns an empty `username`, the SDK connects anonymously exactly as before.
 With `setUserWithIdentityToken`, the existing connection is kept and only
-reconnects when credentials are returned.
+reconnects when credentials are returned, or when the user changed (another
+user without `logout()`, or any login after `logout()`), because the client
+id and will name the user.
 
 The broker URL does not change: the SDK keeps using `mqttURL` / app config /
 realtime LB as before. `setUser()` resolves without waiting for this request,

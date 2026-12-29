@@ -4,16 +4,26 @@ import UrlBuilder from '../url-builder'
 const noop = () => {}
 const sleep = (time) => new Promise((res) => setTimeout(res, time))
 
-function synchronizeFactory(getHttp, getInterval, getSync, getId, logger) {
+function synchronizeFactory(
+  getHttp,
+  getInterval,
+  getSync,
+  getId,
+  logger,
+  getEpoch
+) {
   const emitter = mitt()
   const synchronize = (messageId) => {
     const url = UrlBuilder('api/v2/sdk/sync')
       .param('last_received_comment_id', messageId)
       .build()
+    const epoch = getEpoch()
 
     return getHttp()
       .get(url)
       .then((resp) => {
+        // the user logged out or changed meanwhile
+        if (epoch !== getEpoch()) return
         const results = resp.body.results
         const messages = results.comments
         const lastMessageId = results.meta.last_received_comment_id
@@ -71,16 +81,25 @@ function synchronizeFactory(getHttp, getInterval, getSync, getId, logger) {
     },
   }
 }
-function synchronizeEventFactory(getHttp, getInterval, getSync, getId, logger) {
+function synchronizeEventFactory(
+  getHttp,
+  getInterval,
+  getSync,
+  getId,
+  logger,
+  getEpoch
+) {
   const emitter = mitt()
   const synchronize = (messageId) => {
     const url = UrlBuilder('api/v2/sdk/sync_event')
       .param('start_event_id', messageId)
       .build()
+    const epoch = getEpoch()
 
     return getHttp()
       .get(url)
       .then((resp) => {
+        if (epoch !== getEpoch()) return
         const events = resp.body.events
         const lastId = events
           .map((it) => it.id)
@@ -137,7 +156,7 @@ function synchronizeEventFactory(getHttp, getInterval, getSync, getId, logger) {
     async run() {
       for await (let result of generator()) {
         try {
-          const eventId = result.lastId
+          const eventId = result?.lastId
           if (eventId > getId()) {
             emitter.emit('last-event-id.new', eventId)
             result.messageDelivered.forEach((it) =>
@@ -204,6 +223,7 @@ export default function SyncAdapter(
     enableSyncEvent,
     isRealtimeConnected = () => false,
     syncOnlyWhenDisconnected = () => false,
+    getEpoch = () => 0,
   }
 ) {
   const emitter = mitt()
@@ -229,7 +249,8 @@ export default function SyncAdapter(
     getInterval,
     _getShouldSync,
     lastCommentId,
-    logger
+    logger,
+    getEpoch
   )
   syncFactory.on('last-message-id.new', (id) => (lastMessageId = id))
   syncFactory.on('message.new', (m) => emitter.emit('message.new', m))
@@ -242,7 +263,8 @@ export default function SyncAdapter(
     getInterval,
     _getShouldSyncEvent,
     () => lastEventId,
-    logger
+    logger,
+    getEpoch
   )
   syncEventFactory.on('last-event-id.new', (id) => {
     lastEventId = id
