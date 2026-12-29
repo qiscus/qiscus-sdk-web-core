@@ -24,6 +24,9 @@ export class ExpiredTokenAdapter {
   /** @type {() => boolean} */
   _getAuthenticationStatus
 
+  /** @type {boolean} */
+  _disposed = false
+
   /**
    * @constructor
    *
@@ -82,8 +85,15 @@ export class ExpiredTokenAdapter {
     }
   }
 
+  /** The session ended: stop the timer and ignore a refresh in flight. */
+  dispose() {
+    this._disposed = true
+    this._setTimer(null)
+  }
+
   async refreshAuthToken() {
     if (
+      this._disposed ||
       this._getAuthenticationStatus() == false ||
       this._refreshToken == null
     ) {
@@ -97,6 +107,7 @@ export class ExpiredTokenAdapter {
       })
       .then((r) => {
         let res = r.body.results
+        if (this._disposed) return res
         let token = res.token
 
         this._refreshToken = res.refresh_token

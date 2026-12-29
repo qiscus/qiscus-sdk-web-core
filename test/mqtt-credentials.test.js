@@ -57,6 +57,7 @@ describe('mqtt_config credentials', () => {
       expect(res).to.deep.equal({
         ok: true,
         credentials: { username: 'u', password: 'p' },
+        realtimeId: null,
       })
     })
     it('never throws on HTTP error (endpoint not deployed)', async () => {
@@ -178,6 +179,8 @@ describe('QiscusSDK post-login realtime connection', () => {
         this.credentials = c
         return changed
       },
+      setRealtimeId() {},
+      resubscribeUserChannel() {},
       connect() {
         calls.connect.push(this.credentials)
       },

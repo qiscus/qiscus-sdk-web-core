@@ -49,6 +49,17 @@ export default class MqttAdapter {
     // null = connect anonymously (behavior before mqtt_config support)
     /** @type {{ username: string, password: string } | null} */
     this.credentials = null
+    // Per-user topic prefix from mqtt_config (null = use the token).
+    /** @type {string | null} */
+    this.realtimeId = null
+    // Prefix the user topics are currently subscribed with, so unsubscribe
+    // always targets what was actually subscribed.
+    /** @type {string | null} */
+    this._userTopicPrefix = null
+    // set by closeConnection(): the next client takes what was buffered
+    this._drainBuffersOnConnect = false
+    // every realtime_id / user prefix seen, so logs keep hiding old ones
+    this._pastSecrets = new Set()
     this.matcher = match({
       [when(this.reNewMessage)]: (topic) =>
         this.newMessageHandler.bind(this, topic),
@@ -65,7 +76,8 @@ export default class MqttAdapter {
         this.channelMessageHandler.bind(this, topic),
       [when(this.reMessageUpdated)]: (topic) =>
         this.messageUpdatedHandler.bind(this, topic),
-      [when()]: (topic) => this.logger('topic not handled', topic),
+      [when()]: (topic) =>
+        this.logger('topic not handled', this._redactTopics(topic)),
     })
 
     let mqtt = this.__mqtt_conneck(url)
@@ -129,7 +141,7 @@ export default class MqttAdapter {
   __mqtt_message_handler = (t, m) => {
     const message = m.toString()
     const func = this.matcher(t)
-    this.logger('message', t, m)
+    this.logger('message', this._redactTopics(t), m)
     if (func != null) func(message)
   }
   __mqtt_error_handler = (err) => {
@@ -180,10 +192,41 @@ export default class MqttAdapter {
     mqtt.addListener('message', this.__mqtt_message_handler)
     // #endregion
 
-    this.logger(`resubscribe to old topics ${topics}`)
+    this.logger(`resubscribe to old topics ${this._redactTopics(topics)}`)
     topics.forEach((topic) => mqtt.subscribe(topic))
 
+    if (this._drainBuffersOnConnect) {
+      this._drainBuffersOnConnect = false
+      this._drainBuffersTo(mqtt)
+    }
+
     return mqtt
+  }
+
+  // drop what waits for a client (logout while there is none)
+  clearBuffers() {
+    this.subscribtionBuffer.length = 0
+    this.unsubscribtionBuffer.length = 0
+    this.publishBuffer.length = 0
+  }
+
+  // the first client after closeConnection() takes what was buffered while
+  // there was none
+  _drainBuffersTo(mqtt) {
+    while (this.subscribtionBuffer.length > 0) {
+      const subs = this.subscribtionBuffer.shift()
+      if (subs != null) mqtt.subscribe(...subs)
+    }
+    while (this.unsubscribtionBuffer.length > 0) {
+      const subs = this.unsubscribtionBuffer.shift()
+      if (subs != null) mqtt.unsubscribe(...subs)
+    }
+    while (this.publishBuffer.length > 0) {
+      const data = this.publishBuffer.shift()
+      if (data != null) {
+        mqtt.publish(data.topic, data.payload.toString(), data.options)
+      }
+    }
   }
   /**
    * Whether a closed connection should be replaced by one to a node the load
@@ -295,12 +338,17 @@ export default class MqttAdapter {
    */
   async closeConnection() {
     this.shouldConnect = false
+    if (this.mqtt == null) return
     this.mqtt.end(true, (err) => {
       if (err) {
         this.logger('error when close connection', err.message)
       }
     })
     this.mqtt = null
+    // the subscriptions went with the client: the next login must make them
+    // again, and they wait for the next client
+    this._userTopicPrefix = null
+    this._drainBuffersOnConnect = true
   }
 
   async getMqttNode() {
@@ -315,13 +363,32 @@ export default class MqttAdapter {
     return this.mqtt.connected
   }
 
+  /**
+   * Hide the token / realtime_id part of user topics before logging.
+   * @param {string | string[] | any[]} value
+   */
+  _redactTopics(value) {
+    const secrets = [
+      this.realtimeId,
+      this._userTopicPrefix,
+      this.core.userData?.token,
+      ...this._pastSecrets,
+    ].filter((s) => typeof s === 'string' && s.length > 0)
+    const redact = (v) => {
+      if (Array.isArray(v)) return v.map(redact)
+      if (typeof v !== 'string') return v
+      return secrets.reduce((acc, s) => acc.split(s).join('***'), v)
+    }
+    return redact(value)
+  }
+
   subscribtionBuffer = []
   subscribe(...args) {
     this.subscribtionBuffer.push(args)
     while (this.mqtt != null && this.subscribtionBuffer.length > 0) {
       const subs = this.subscribtionBuffer.shift()
       if (subs != null) {
-        this.logger('subscribe topic', subs)
+        this.logger('subscribe topic', this._redactTopics(subs))
         this.mqtt.subscribe(...subs)
       }
     }
@@ -329,11 +396,20 @@ export default class MqttAdapter {
 
   unsubscribtionBuffer = []
   unsubscribe(...args) {
+    // no client, so nothing is subscribed: cancel the waiting subscribe instead
+    // of queueing an unsubscribe that would later hit a newer subscribe
+    if (this.mqtt == null) {
+      const topics = [].concat(args[0])
+      this.subscribtionBuffer = this.subscribtionBuffer.filter(
+        ([topic]) => !topics.includes(topic)
+      )
+      return
+    }
     this.unsubscribtionBuffer.push(args)
     while (this.mqtt != null && this.unsubscribtionBuffer.length > 0) {
       const subs = this.unsubscribtionBuffer.shift()
       if (subs != null) {
-        this.logger('unsubscribe topic', subs)
+        this.logger('unsubscribe topic', this._redactTopics(subs))
         this.mqtt.unsubscribe(...subs)
       }
     }
@@ -537,13 +613,13 @@ export default class MqttAdapter {
   }
 
   channelMessageHandler(topic, message) {
-    this.logger('on:channel-message', topic, message)
+    this.logger('on:channel-message', this._redactTopics(topic), message)
     this.emit('new-message', JSON.parse(message))
   }
 
   messageUpdatedHandler(topic, message) {
     message = JSON.parse(message)
-    this.logger('on:message-updated', topic, message)
+    this.logger('on:message-updated', this._redactTopics(topic), message)
     this.emit('message:updated', message)
   }
 
@@ -578,26 +654,97 @@ export default class MqttAdapter {
     return this.unsubscribeRoom.bind(this)
   }
 
-  subscribeUserChannel() {
-    this.subscribe(`${this.core.userData.token}/c`)
-    this.subscribe(`${this.core.userData.token}/n`)
-    this.subscribe(`${this.core.userData.token}/update`)
+  /**
+   * Prefix of the user topics: realtime_id when mqtt_config gave one,
+   * otherwise the auth token (backward compatible).
+   */
+  _currentUserPrefix(token = this.core.userData?.token) {
+    return this.realtimeId != null ? this.realtimeId : token
   }
 
+  /**
+   * @param {string | null} realtimeId
+   * @return {boolean} true when the value changed
+   */
+  setRealtimeId(realtimeId) {
+    const next =
+      typeof realtimeId === 'string' && realtimeId.length > 0
+        ? realtimeId
+        : null
+    const changed = next !== this.realtimeId
+    this.realtimeId = next
+    if (next != null) this._pastSecrets.add(next)
+    return changed
+  }
+
+  _subscribeUserPrefix(prefix) {
+    if (prefix == null) return
+    this._userTopicPrefix = prefix
+    this._pastSecrets.add(prefix)
+    this.subscribe(`${prefix}/c`)
+    this.subscribe(`${prefix}/n`)
+    this.subscribe(`${prefix}/update`)
+  }
+  _unsubscribeUserPrefix(prefix) {
+    if (prefix == null) return
+    this.unsubscribe(`${prefix}/c`)
+    this.unsubscribe(`${prefix}/n`)
+    this.unsubscribe(`${prefix}/update`)
+    if (this._userTopicPrefix === prefix) this._userTopicPrefix = null
+  }
+
+  subscribeUserChannel() {
+    this._subscribeUserPrefix(this._currentUserPrefix())
+  }
   subscribeUserChannelByToken(token) {
-    this.subscribe(`${token}/c`)
-    this.subscribe(`${token}/n`)
-    this.subscribe(`${token}/update`)
+    this._subscribeUserPrefix(this._currentUserPrefix(token))
   }
   unsubscribeUserChannel() {
-    this.unsubscribe(`${this.core.userData.token}/c`)
-    this.unsubscribe(`${this.core.userData.token}/n`)
-    this.unsubscribe(`${this.core.userData.token}/update`)
+    this._unsubscribeUserPrefix(
+      this._userTopicPrefix ?? this._currentUserPrefix()
+    )
   }
   unsusbcribeUserChannelByToken(token) {
-    this.unsubscribe(`${token}/c`)
-    this.unsubscribe(`${token}/n`)
-    this.unsubscribe(`${token}/update`)
+    this._unsubscribeUserPrefix(this._userTopicPrefix ?? token)
+  }
+
+  /** Forget the per-user realtime_id (logout). */
+  clearRealtimeId() {
+    this.realtimeId = null
+  }
+
+  /**
+   * Move the user topics to the prefix that is current now (after realtime_id
+   * or token changed). No-op when already subscribed with it.
+   */
+  resubscribeUserChannel() {
+    const next = this._currentUserPrefix()
+    const prev = this._userTopicPrefix
+    if (prev === next) return
+    this._unsubscribeUserPrefix(prev)
+    this._subscribeUserPrefix(next)
+  }
+
+  /**
+   * A login over a live session. For another user: unsubscribe everything the
+   * previous one had (so a new client does not resubscribe it) and forget its
+   * realtime_id and credentials. Same user, new token: nothing to do here,
+   * mqtt_config moves the user topics.
+   *
+   * @param {boolean} userChanged
+   */
+  switchSession(userChanged) {
+    if (!userChanged) return
+    this.clearBuffers()
+    // messages already on their way to this client are the previous user's.
+    // It keeps recording subscriptions for the next client to take over.
+    this.mqtt?.removeListener?.('message', this.__mqtt_message_handler)
+    const topics =
+      this.mqtt == null ? [] : Object.keys(this.mqtt._resubscribeTopics)
+    if (topics.length > 0) this.unsubscribe(topics)
+    this._userTopicPrefix = null
+    this.realtimeId = null
+    this.credentials = null
   }
 
   publishPresence(userId, isOnline = true) {
@@ -607,8 +754,15 @@ export default class MqttAdapter {
   }
 
   disconnect() {
-    this.publishPresence(this.core.userData.email, false)
-    this.unsubscribe(Object.keys(this.mqtt._resubscribeTopics))
+    this.mqtt?.removeListener?.('message', this.__mqtt_message_handler)
+    if (this.mqtt == null) {
+      this.clearBuffers()
+    } else {
+      this.publishPresence(this.core.userData.email, false)
+      this.unsubscribe(Object.keys(this.mqtt._resubscribeTopics))
+    }
+    this._userTopicPrefix = null
+    this.realtimeId = null
   }
 
   subscribeUserPresence(userId) {
